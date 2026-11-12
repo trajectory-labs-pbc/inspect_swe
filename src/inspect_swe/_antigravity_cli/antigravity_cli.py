@@ -172,6 +172,7 @@ def antigravity_cli(
     commands_filter: CommandsFilter | None = None,
     model_resolver: ModelResolver | None = None,
     accumulate_conversations: bool = False,
+    skip_permissions: bool | None = None,
     exec_timeout: float | None = DEFAULT_CLI_EXEC_TIMEOUT_SECONDS,
     poll_timeout_recovery: float | None = None,
 ) -> Agent:
@@ -233,6 +234,13 @@ def antigravity_cli(
             `None` to defer.
         accumulate_conversations: Keep every bridge conversation in
             `state.messages` rather than only the main agent loop.
+        skip_permissions: Whether the CLI runs with
+            `--dangerously-skip-permissions`. `None` (the default) passes the
+            flag to an unattended run and withholds it in centaur mode, where
+            the human at the terminal approves each action. `True` also puts
+            the flag on the centaur `agy` alias, so an attended session runs
+            commands without asking. `False` is valid only in centaur mode:
+            nobody can answer an unattended run's approval prompt.
         exec_timeout: Wall-time limit in seconds for each unattended Antigravity
             invocation. Defaults to 30 minutes; an invocation that exceeds it is
             terminated. `0` times out immediately; `None` disables the deadline.
@@ -246,6 +254,10 @@ def antigravity_cli(
     # resolve centaur
     if centaur is True:
         centaur = CentaurOptions()
+
+    permission_args = _permission_args(
+        unattended=centaur is False, skip_permissions=skip_permissions
+    )
 
     # resolve model
     model = f"inspect/{model}" if model is not None else "inspect"
@@ -363,17 +375,21 @@ def antigravity_cli(
                 *(["--effort", effort] if effort is not None else []),
             ]
 
-            # These are print-mode concerns. The human at a Centaur terminal
-            # approves actions and reads ordinary output, so it receives none.
+            # The slash-command and output-format flags are print-mode concerns.
+            # The human at a Centaur terminal reads ordinary output, so it
+            # receives neither, and approves actions unless the caller set
+            # `skip_permissions`.
             if centaur is False:
                 cmd.extend(
                     [
                         "--disable-slash-commands",
-                        "--dangerously-skip-permissions",
+                        *permission_args,
                         "--output-format",
                         "json",
                     ]
                 )
+            else:
+                cmd.extend(permission_args)
             agent_env = build_antigravity_agent_env(
                 bridge_port=bridge.port, sandbox_home=sandbox_home, env=env
             )
@@ -802,6 +818,22 @@ def _verify_native_result(stdout: str, conversation_id: str | None) -> None:
             f"antigravity cli returned conversation {returned!r} but this run "
             f"bound {conversation_id!r}; refusing to score a conversation it did not run"
         )
+
+
+def _permission_args(*, unattended: bool, skip_permissions: bool | None) -> list[str]:
+    """The CLI's permission flag for this run, or nothing.
+
+    An unattended run always skips approval prompts, because nobody is there
+    to answer one. A centaur session skips them only when the caller asks.
+    """
+    if unattended:
+        if skip_permissions is False:
+            raise ValueError(
+                "skip_permissions=False needs centaur mode: an unattended "
+                "Antigravity CLI run has nobody to approve its actions."
+            )
+        return ["--dangerously-skip-permissions"]
+    return ["--dangerously-skip-permissions"] if skip_permissions else []
 
 
 async def _run_antigravity_cli_centaur(

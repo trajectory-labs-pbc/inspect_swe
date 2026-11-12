@@ -1,3 +1,4 @@
+import json
 import shlex
 import uuid
 from pathlib import Path
@@ -176,6 +177,7 @@ def claude_code(
     *,
     model_resolver: ModelResolver | None = None,
     accumulate_conversations: bool = False,
+    forward_client_headers: Mapping[str, Sequence[str]] | None = None,
     poll_timeout_recovery: float | None = None,
     **deprecated_args: Unpack[ClaudeCodeDeprecatedArgs],
 ) -> Agent:
@@ -297,6 +299,12 @@ def claude_code(
             bridged call is never reviewed. Left `True` under `"auto"`, a run
             whose entire tool surface is bridged produces ZERO adjudications and
             looks clean while being wholly unreviewed.
+        forward_client_headers: Client request headers the model bridge may
+            forward to the model provider, by header name and the values allowed
+            for it (passed unchanged as `sandbox_agent_bridge(forward_client_headers=...)`).
+            Claude Code sends feature flags such as `anthropic-beta` values that
+            the bridge drops unless they are listed here. Defaults to `None`,
+            the bridge's own default.
         poll_timeout_recovery: Seconds the model bridge keeps re-polling its
             proxy server after a poll of it times out, instead of failing the
             sample (`sandbox_agent_bridge(poll_timeout_recovery=...)`). Defaults
@@ -378,6 +386,14 @@ def claude_code(
             )
         )
 
+        # Passed only when given, so a bridge without the parameter still works
+        # for every caller that does not ask for it.
+        bridge_forward_header_args: dict[str, Any] = (
+            {"forward_client_headers": forward_client_headers}
+            if forward_client_headers is not None
+            else {}
+        )
+
         async with (
             checkpointer() as cp,
             sandbox_agent_bridge(
@@ -399,6 +415,7 @@ def claude_code(
                 accumulate_conversations=accumulate_conversations,
                 **bridge_header_args,
                 **bridge_recovery_args,
+                **bridge_forward_header_args,
             ) as bridge,
         ):
             if cp.attempt == "resume_for_scoring":
@@ -462,8 +479,9 @@ def claude_code(
                 cmd.append("--allowed-tools")
                 cmd.append(",".join(cmd_allowed_tools))
             if disallowed_tools is not None and len(disallowed_tools) > 0:
-                cmd.append("--disallowed-tools")
-                cmd.append(",".join(disallowed_tools))
+                cmd.extend(
+                    _disallowed_tools_args(disallowed_tools, centaur=bool(centaur))
+                )
 
             prompt, has_assistant_response = build_user_prompt(state.messages)
 
@@ -881,6 +899,51 @@ def resolve_mcp_server_allowed_tools(
     return allowed_tools
 
 
+def _disallowed_tools_args(
+    disallowed_tools: Sequence[str], *, centaur: bool
+) -> list[str]:
+    """The `--disallowed-tools` arguments for the `claude` command.
+
+    `--disallowed-tools <tools...>` is variadic. In centaur mode the command
+    becomes a shell alias, and a trailing two-word `--disallowed-tools A,B`
+    takes the prompt of `claude "a prompt"` as one more tool name. The
+    `--flag=value` form binds only its own value, so the alias gets that form.
+    """
+    tools = ",".join(disallowed_tools)
+    if centaur:
+        return [f"--disallowed-tools={tools}"]
+    return ["--disallowed-tools", tools]
+
+
+def _centaur_claude_config(cwd: str) -> str:
+    """Shell text that seeds `~/.claude.json` for the centaur login shell.
+
+    The seed skips onboarding and the bypass-permissions acknowledgement, and
+    records `cwd` as a trusted project: Claude Code 2.1.332 and later show an
+    "Is this a project you trust?" dialog, whose default answer exits, for any
+    folder with no `projects[<folder>].hasTrustDialogAccepted` entry. (Claude
+    Code never records trust for the home folder, so a session that starts
+    there is asked every time whatever is seeded.)
+
+    The rc text runs on every shell start. It writes the seed only when the file
+    holds no accepted trust entry, so what Claude Code itself saved in an
+    earlier terminal, the trust entry included, is not overwritten by the next.
+    """
+    seed = json.dumps(
+        {
+            "hasCompletedOnboarding": True,
+            "bypassPermissionsModeAccepted": True,
+            "projects": {cwd: {"hasTrustDialogAccepted": True}},
+        },
+        separators=(",", ":"),
+    )
+    return (
+        """if ! grep -q '"hasTrustDialogAccepted": *true' "$HOME"/.claude.json"""
+        f""" 2>/dev/null; then printf '%s\\n' {shlex.quote(seed)}"""
+        """ > "$HOME"/.claude.json; fi"""
+    )
+
+
 async def run_claude_code_centaur(
     options: CentaurOptions,
     claude_cmd: list[str],
@@ -897,7 +960,7 @@ async def run_claude_code_centaur(
     session.refresh = consumer.refresh
 
     agent_env_vars = [f'export {k}="{v}"' for k, v in agent_env.items()]
-    claude_config = """echo '{"hasCompletedOnboarding":true,"bypassPermissionsModeAccepted":true}' > "$HOME"/.claude.json"""
+    claude_config = _centaur_claude_config(session.cwd)
     path_config = [
         'mkdir -p "$HOME/.local/bin"',
         'export PATH="$HOME/.local/bin:$PATH"',
