@@ -1,88 +1,103 @@
 """Bridge `ModelEventSink` for Codex CLI sub-agent spans.
 
-The sink opens spans from a parent's native `spawn_agent` tool call and binds
-the result's exact native routing key to that tool-call ID. V1 returns an
-`agent_id`; v2 returns a slash-prefixed `task_name`, which the bridge preserves
-as the raw `agent_message` recipient on the child `ModelEvent`. A child event
-whose native recipient arrives before its root receives the matching result is
-held until that exact result binds it to one open span.
+The sink opens a span for each `spawn_agent` tool call (a start) and files each
+later `ModelEvent` under the agent that made it, by the Codex thread IDs the
+bridge copies onto the event's metadata. A call of a thread with no parent
+thread is not a sub-agent's (the main agent, Codex's own title request, the
+main agent after Codex starts again) and is written at once in the outer span.
 
-When a root request carries the bridge's exact native Codex thread identity,
-the consumer keeps it in the outer span even while a child is live. Root
-identity takes precedence over recipient routing, and ambiguous or unresolved
-child bootstrap records fail rather than guessing from history or being
-silently emitted unscoped.
+A sub-agent's call names its parent's thread. Its first call is matched to a
+start that its parent made and whose result returned the name the call
+carries: v1 returns an `agent_id`, which is the sub-agent's thread ID; v2
+returns the slash-prefixed `task_name`, which the bridge preserves as the raw
+`agent_message` recipient of the call. Codex sends that first call before the
+parent reads the start's result, so a call that matches nothing yet is held.
+A match binds the thread to the agent, and every later call of the thread goes
+to that agent's span, also after the span ended.
+
+`reset()` runs between launches of Codex, which resumes the same conversations,
+so what is known of each thread and agent stays. It ends the open spans and
+writes each call still held, marked as unmatched, so no call is lost.
 
 Codex's bridge-local compaction marker is emitted as a `CompactionEvent`.
 """
 
 from dataclasses import dataclass
+from logging import getLogger
 
-from inspect_ai.event import CompactionEvent, SpanBeginEvent, SpanEndEvent
+from inspect_ai.event import CompactionEvent, InfoEvent, SpanBeginEvent, SpanEndEvent
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.log import transcript
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageTool
 from inspect_ai.model._model import ModelEventSink
 from inspect_ai.util._span import current_span_id
+from pydantic import JsonValue
 
 from .detection import (
     agent_message_recipients,
     completed_agent_keys,
     find_close_targets,
     find_spawned_agents,
+    is_aborted_result,
     is_compaction_request,
     spawn_result,
+    thread_ids,
 )
 from .toolview import tool_view
 
+logger = getLogger(__name__)
+
 
 @dataclass
-class _OpenAgent:
-    """A sub-agent span currently open (spawn_agent seen, not yet closed)."""
+class _Agent:
+    """A sub-agent: the start that opened its span and what Codex said of it."""
 
-    call_id: str
     span_id: str
-    native_key: str | None = None
+    task_name: str | None
+    # thread and Codex session of the call that made the start; None when that
+    # call had no thread ID
+    thread_id: str | None
+    session: str | None
+    # the consumer's clock when the call that made the start completed
+    started: int
+    # the name the start's result gave: a v1 `agent_id` or a v2 `task_name`
+    name: str | None = None
+    # whether the start's thread read a result for it; a refusal is one too
+    resulted: bool = False
+    # whether the sub-agent's thread is known: one of its calls matched the start
+    bound: bool = False
+    open: bool = True
 
 
-@dataclass
-class _PendingChildEvent:
-    """A child event awaiting an exact native spawn-result binding."""
+@dataclass(eq=False)
+class _Held:
+    """A call that matches no start yet; compared by identity, as events are large."""
 
     event: ModelEvent
-    recipients: set[str]
+    thread_id: str | None
+    parent_thread_id: str | None
+    # the names the call carries: its recipients, else its own thread ID
+    names: list[str]
+    # the consumer's clock at the call's completion, if it completed
+    completed: int | None = None
 
 
 class CodexConsumer(ModelEventSink):
     def __init__(self) -> None:
-        # spawn tool_call_id → open sub-agent span. Insertion order = open order
-        # (used to close innermost-first in reset()).
-        self._agents: dict[str, _OpenAgent] = {}
-        # native routing key → all spawn tool-call IDs that returned it. A
-        # duplicate key is ambiguous and must never select a child span.
-        self._agent_key_index: dict[str, set[str]] = {}
-
-        # Pinned Codex 0.153.1 `spawn_agent_internal()` sends the initial
-        # inter-agent communication before it returns the `LiveAgent` whose
-        # result supplies this recipient, so this ordering is native.
-        # Preserve the event until that result identifies one open child span.
-        self._pending_child_events: list[_PendingChildEvent] = []
-
-        # A held event may complete before the parent receives the result that
-        # gives it a span. Delay its completion processing so any descendants
-        # inherit the correct child span after the exact binding arrives.
-        self._completed_pending_events: set[int] = set()
-
-        # native routing key → nickname (Codex's friendly per-agent name).
+        # start tool_call_id → agent, in span order (reset ends innermost first)
+        self._agents: dict[str, _Agent] = {}
+        # sub-agent thread ID → the agent it is bound to
+        self._threads: dict[str, _Agent] = {}
+        # thread ID → main thread ID of its Codex session, from its first call.
+        # One lookup of the parent, never a walk: the IDs come from the sandbox.
+        self._sessions: dict[str, str] = {}
+        self._held: list[_Held] = []
+        # Advanced by each callback, to compare a start with a thread.
+        self._clock = 0
+        # thread ID → the clock at its first call
+        self._first_calls: dict[str, int] = {}
+        # name → nickname (Codex's friendly per-agent name), for tool views
         self._nicknames: dict[str, str] = {}
-
-        # Root Codex Responses thread. The bridge projects it from native
-        # client_metadata, so a root continuation remains distinguishable while
-        # a child span is live.
-        self._root_thread_id: str | None = None
-
-        # ModelEvents we've _event()'d, so on_complete knows to _event_updated.
-        self._emitted_events: set[int] = set()
 
     @property
     def outer_span_id(self) -> str | None:
@@ -95,86 +110,240 @@ class CodexConsumer(ModelEventSink):
         return current_span_id()
 
     def reset(self) -> None:
-        """Close any open spans and clear per-attempt state.
+        """Write what is still held and end the open spans.
 
-        Called between Codex attempts and after the attempt loop, so the span
-        tree stays balanced even if Codex exited before a child binds.
+        Called between Codex launches and after the last, so the span tree
+        stays balanced and no held call is lost. A held call that still matches
+        nothing is written in the span it was made under and marked; what it
+        started or read may then place another held call.
         """
-        self._flush_pending_child_events()
-        unresolved_recipients = sorted(
-            {
-                recipient
-                for pending in self._pending_child_events
-                for recipient in pending.recipients
+        self._place_held()
+        unmatched: list[_Held] = []
+        while self._held:
+            held = self._next_unmatched()
+            self._held.remove(held)
+            self._write_unmatched(held)
+            unmatched.append(held)
+            self._place_held()
+        if unmatched:
+            names = sorted({name for held in unmatched for name in held.names})
+            data: dict[str, JsonValue] = {
+                "unmatched_sub_agents": [*names],
+                "model_event_uuids": [held.event.uuid for held in unmatched],
             }
-        )
-
-        for call_id in reversed(list(self._agents.keys())):
-            agent = self._agents.pop(call_id)
-            transcript()._event(SpanEndEvent(id=agent.span_id))
-        self._agent_key_index.clear()
-        self._pending_child_events.clear()
-        self._nicknames.clear()
-        self._emitted_events.clear()
-        self._completed_pending_events.clear()
-        self._root_thread_id = None
-
-        if unresolved_recipients:
-            raise RuntimeError(
-                "Codex child events were not bound to an exact native "
-                f"spawn result: {', '.join(unresolved_recipients)}."
+            transcript()._event(InfoEvent(source="codex_cli", data=data))
+            logger.warning(
+                "Codex sub-agent calls matched no start and were written in the "
+                f"span they were made under: {', '.join(names)}"
             )
+        for agent in reversed(self._agents.values()):
+            if agent.open:
+                self._end(agent)
 
     # ------------------------------------------------------------------
     # ModelEventSink callbacks (called from the bridge)
     # ------------------------------------------------------------------
 
     def on_pending(self, event: ModelEvent) -> None:
-        # A root's native thread ID wins over child routing even while a child
-        # is open. Bind any earlier child bootstrap records first because a
-        # root receives the spawn result after the child can start.
-        self._harvest_bindings(event.input)
-        self._flush_pending_child_events()
-        completed_keys = completed_agent_keys(event.input)
-        for native_key in completed_keys:
-            self._close_agent_key(native_key)
+        self._clock += 1
+        thread_id, parent_thread_id = thread_ids(event.metadata)
+        if thread_id is not None and thread_id not in self._sessions:
+            self._first_calls[thread_id] = self._clock
+            if parent_thread_id is None:
+                self._sessions[thread_id] = thread_id
+            else:
+                self._sessions[thread_id] = self._sessions.get(
+                    parent_thread_id, parent_thread_id
+                )
+        # A start's result arrives after its sub-agent's first call, so a result
+        # read here may place a held call.
+        self._read_spawn_results(event.input, thread_id)
+        self._place_held()
+        completed = completed_agent_keys(event.input)
+        session = self._session_of(thread_id)
+        for name in completed:
+            self._end_agents(name, session)
 
-        root_thread_id = _root_thread_id(event.metadata)
-        if root_thread_id is not None:
-            if self._root_thread_id is None:
-                self._root_thread_id = root_thread_id
-            if root_thread_id == self._root_thread_id:
-                event.span_id = self.outer_span_id
-                self._emit_event(event)
-                return
+        if thread_id is not None and parent_thread_id is None:
+            event.span_id = self.outer_span_id
+            self._write(event)
+            return
 
         recipients = agent_message_recipients(event.input)
-        span_id = self._child_span_for_recipients(recipients)
+        names = sorted(recipients)
+        if not names and thread_id is not None:
+            names = [thread_id]
+        call = _Held(event, thread_id, parent_thread_id, names)
+        span_id = self._span_of(call)
         if span_id is not None:
             event.span_id = span_id
-            self._emit_event(event)
-            return
-        if recipients and self._agents and not completed_keys:
-            self._pending_child_events.append(
-                _PendingChildEvent(event=event, recipients=recipients)
-            )
-            self._flush_pending_child_events()
-            return
-
-        event.span_id = None if self._agents else self.outer_span_id
-        self._emit_event(event)
+            self._write(event)
+        elif thread_id is not None or (
+            recipients and self._any_open() and not completed
+        ):
+            # Read now: the outer span can rotate before a held call is written.
+            event.span_id = self.outer_span_id
+            self._held.append(call)
+        else:
+            event.span_id = None if self._any_open() else self.outer_span_id
+            self._write(event)
 
     def on_complete(self, event: ModelEvent) -> None:
-        if any(pending.event is event for pending in self._pending_child_events):
-            self._completed_pending_events.add(id(event))
-            return
-        self._complete_event(event)
+        self._clock += 1
+        for held in self._held:
+            if held.event is event:
+                held.completed = self._clock
+                return
+        self._complete_event(event, self._clock)
 
     # ------------------------------------------------------------------
     # internal
     # ------------------------------------------------------------------
 
-    def _complete_event(self, event: ModelEvent) -> None:
+    def _span_of(self, call: _Held) -> str | None:
+        """The span the call belongs to, or None while it matches no start.
+
+        A call with no thread ID matches by name alone, among the open agents
+        of every session, exactly one. A sub-agent's call goes to the agent its
+        thread is bound to; its first call matches a start by name and binds.
+        """
+        if call.thread_id is None:
+            return self._span_by_name_alone(call.names)
+        agent = self._threads.get(call.thread_id)
+        if agent is None:
+            if len(call.names) != 1 or call.parent_thread_id is None:
+                return None
+            agent = self._start_for(
+                call.parent_thread_id, call.names[0], self._first_calls[call.thread_id]
+            )
+            if agent is None:
+                return None
+            self._threads[call.thread_id] = agent
+            agent.bound = True
+        return agent.span_id
+
+    def _span_by_name_alone(self, names: list[str]) -> str | None:
+        """The one open agent that the call's single name selects, else None."""
+        if len(names) != 1:
+            return None
+        agents = [a for a in self._agents.values() if a.open and a.name == names[0]]
+        return agents[0].span_id if len(agents) == 1 else None
+
+    def _start_for(
+        self, parent_thread_id: str, name: str, first_call: int
+    ) -> _Agent | None:
+        """The start by the parent thread that made the sub-agent `name`, or None.
+
+        `first_call` is the clock at the sub-agent's first call. Codex makes a
+        sub-agent from the finished response of its parent, so only a start that
+        completed before then can be the one. While a call of the parent that
+        completed before then is held, a start in it is not known yet.
+
+        Of several such starts only the newest can be the one, by a rule of Codex
+        that the log does not show: a name is given again only when its earlier
+        holder can no longer work. Check it again when Codex moves. In
+        rust-v0.174.0, `reserve_agent_path` (core/src/agent/registry.rs) refuses a
+        name that an agent holds, and only `release_spawned_thread` frees it.
+
+        That start must have returned the name, and no other thread may be bound
+        to it. A refused start made no sub-agent and does not count.
+        """
+        if any(
+            held.thread_id == parent_thread_id
+            and held.completed is not None
+            and held.completed < first_call
+            for held in self._held
+        ):
+            return None
+        task_name = name.rsplit("/", 1)[-1]
+        starts = [
+            agent
+            for agent in self._agents.values()
+            if agent.thread_id == parent_thread_id
+            and agent.started < first_call
+            and (
+                agent.name == name
+                or (not agent.resulted and agent.task_name == task_name)
+            )
+        ]
+        latest = max((agent.started for agent in starts), default=None)
+        # One response can hold two starts with the name, and Codex accepts one:
+        # the start that returned the name.
+        newest = [a for a in starts if a.started == latest and a.name == name]
+        if len(newest) != 1 or newest[0].bound:
+            return None
+        return newest[0]
+
+    def _place_held(self) -> None:
+        """Write the oldest held call that matches, until none does.
+
+        A placed call may read results or start agents that let another held
+        call match. The search starts over at the oldest each time, so a thread's
+        calls stay in order: the call that started an agent goes before the call
+        that reads the start's result.
+        """
+        while True:
+            for held in self._held:
+                span_id = self._span_of(held)
+                if span_id is not None:
+                    break
+            else:
+                return
+            self._held.remove(held)
+            held.event.span_id = span_id
+            self._write_held(held)
+
+    def _write_held(self, held: _Held) -> None:
+        # The earlier call that made a start may itself have been held, so the
+        # start's result in this call was not read at arrival.
+        self._read_spawn_results(held.event.input, held.thread_id)
+        self._write(held.event)
+        if held.completed is not None:
+            self._complete_event(held.event, held.completed)
+
+    def _next_unmatched(self) -> _Held:
+        """The held call to write next: the oldest whose parent has no held call.
+
+        A held call of the parent thread may start, or read the result that
+        names, the agent the child's call matches, so it goes first. Parent IDs
+        come from the sandbox and could form a cycle: then the oldest goes.
+        """
+        for held in self._held:
+            parent = held.parent_thread_id
+            if parent is None or all(other.thread_id != parent for other in self._held):
+                return held
+        return self._held[0]
+
+    def _write_unmatched(self, held: _Held) -> None:
+        """Write a held call in the span it was made under, marked unmatched."""
+        event = held.event
+        self._read_spawn_results(event.input, held.thread_id)
+        event.metadata = {
+            **(event.metadata or {}),
+            "codex_unmatched_sub_agent": held.names,
+        }
+        # Only this consumer should write the event, but `_event` raises on a
+        # second write, and a close must not fail.
+        if transcript()._is_resident(event):
+            transcript()._event_updated(event)
+        else:
+            self._write(event)
+        if held.completed is not None:
+            self._complete_event(event, held.completed)
+
+    def _write(self, event: ModelEvent) -> None:
+        if is_compaction_request(event.input):
+            transcript()._event(
+                CompactionEvent(
+                    source="codex_cli",
+                    span_id=event.span_id,
+                    metadata={"trigger": "auto"},
+                )
+            )
+        transcript()._event(event)
+
+    def _complete_event(self, event: ModelEvent, completed: int) -> None:
+        """Process a completed call's output; `completed` is the clock at its completion."""
         msg = event.output.message if event.output else None
         if msg is not None and msg.tool_calls:
             # custom rendering for Codex built-in tools (see toolview.py)
@@ -184,17 +353,20 @@ class CodexConsumer(ModelEventSink):
                     if custom is not None:
                         tc.view = custom
 
-            # Open each child before its first call can arrive. A buffered
-            # parent reaches here only after `_flush_pending_child_events()`
-            # has assigned its exact span.
+            thread_id, _ = thread_ids(event.metadata)
+            session = self._session_of(thread_id)
+            # Open each agent before its first call can arrive.
             parent_span_id = event.span_id or self.outer_span_id
             for spawned in find_spawned_agents(msg.tool_calls):
                 if spawned.call_id in self._agents:
-                    continue  # idempotent (defensive against retries)
+                    continue  # a start call ID seen again opens no second span
                 span_id = f"agent-{spawned.call_id}"
-                self._agents[spawned.call_id] = _OpenAgent(
-                    call_id=spawned.call_id,
+                self._agents[spawned.call_id] = _Agent(
                     span_id=span_id,
+                    task_name=spawned.task_name,
+                    thread_id=thread_id,
+                    session=session,
+                    started=completed,
                 )
                 metadata: dict[str, str] = {"agent_type": spawned.agent_type}
                 if spawned.reasoning_effort:
@@ -209,97 +381,57 @@ class CodexConsumer(ModelEventSink):
                     )
                 )
 
-            # explicit close_agent calls
             for target in find_close_targets(msg.tool_calls):
-                self._close_agent_key(target)
+                self._end_agents(target, session)
 
-        if id(event) in self._emitted_events:
-            self._emitted_events.discard(id(event))
-            transcript()._event_updated(event)
+        transcript()._event_updated(event)
 
-    def _emit_event(self, event: ModelEvent) -> None:
-        if is_compaction_request(event.input):
-            transcript()._event(
-                CompactionEvent(
-                    source="codex_cli",
-                    span_id=event.span_id,
-                    metadata={"trigger": "auto"},
-                )
-            )
-        self._emitted_events.add(id(event))
-        transcript()._event(event)
+    def _read_spawn_results(
+        self, input_messages: list[ChatMessage], thread_id: str | None
+    ) -> None:
+        """Take each start's result that the thread of the start reads.
 
-    def _harvest_bindings(self, input_messages: list[ChatMessage]) -> None:
-        """Bind a native spawn result key to its exact open tool-call span."""
+        An aborted start has no result: its sub-agent can exist all the same.
+        A sub-agent started with its parent's history carries a synthetic
+        `aborted` result for its own start, so a result counts only in a call of
+        the thread that made the start, or when either has no thread ID.
+        """
         for msg in input_messages:
-            if not isinstance(msg, ChatMessageTool):
+            if not isinstance(msg, ChatMessageTool) or msg.tool_call_id is None:
                 continue
+            agent = self._agents.get(msg.tool_call_id)
+            if agent is None or agent.resulted or is_aborted_result(msg):
+                continue
+            if (
+                agent.thread_id is not None
+                and thread_id is not None
+                and agent.thread_id != thread_id
+            ):
+                continue
+            agent.resulted = True
             result = spawn_result(msg)
-            if result is None or msg.tool_call_id is None:
+            if result is None:
                 continue
+            agent.name = result.native_key
             if result.nickname is not None:
                 self._nicknames[result.native_key] = result.nickname
-            agent = self._agents.get(msg.tool_call_id)
-            if agent is not None and agent.native_key is None:
-                agent.native_key = result.native_key
-                self._agent_key_index.setdefault(result.native_key, set()).add(
-                    msg.tool_call_id
-                )
 
-    def _flush_pending_child_events(self) -> None:
-        """Emit held native-recipient events after an exact unique binding."""
-        pending_events: list[_PendingChildEvent] = []
-        for pending in self._pending_child_events:
-            span_id = self._child_span_for_recipients(pending.recipients)
-            if span_id is None:
-                pending_events.append(pending)
-                continue
-            pending.event.span_id = span_id
-            self._emit_event(pending.event)
-            if id(pending.event) in self._completed_pending_events:
-                self._completed_pending_events.discard(id(pending.event))
-                self._complete_event(pending.event)
-        self._pending_child_events = pending_events
+    def _session_of(self, thread_id: str | None) -> str | None:
+        return self._sessions.get(thread_id) if thread_id is not None else None
 
-    def _child_span_for_recipients(self, recipients: set[str]) -> str | None:
-        """Return one open span only when every recipient maps to that span."""
-        if not recipients:
-            return None
-        call_ids: set[str] = set()
-        for recipient in recipients:
-            candidates = self._agent_key_index.get(recipient)
-            if candidates is None or len(candidates) != 1:
-                return None
-            call_ids.update(candidates)
-        if len(call_ids) != 1:
-            return None
-        agent = self._agents.get(call_ids.pop())
-        return agent.span_id if agent is not None else None
+    def _any_open(self) -> bool:
+        return any(agent.open for agent in self._agents.values())
 
-    def _close_agent_key(self, native_key: str) -> None:
-        call_ids = self._agent_key_index.pop(native_key, set())
-        for call_id in call_ids:
-            agent = self._agents.pop(call_id, None)
-            if agent is not None:
-                transcript()._event(SpanEndEvent(id=agent.span_id))
+    def _end_agents(self, name: str, session: str | None) -> None:
+        """End the open agents called `name`; a call with a thread ends its session's only."""
+        for agent in self._agents.values():
+            if (
+                agent.open
+                and agent.name == name
+                and (session is None or agent.session == session)
+            ):
+                self._end(agent)
 
-
-def _root_thread_id(metadata: object) -> str | None:
-    """Return the bridge-projected native root thread identity, if present."""
-    if not isinstance(metadata, dict):
-        return None
-    agent_bridge = metadata.get("agent_bridge")
-    if not isinstance(agent_bridge, dict):
-        return None
-    codex = agent_bridge.get("codex")
-    if not isinstance(codex, dict):
-        return None
-    thread_id = codex.get("thread_id")
-    if (
-        isinstance(thread_id, str)
-        and thread_id
-        and "parent_thread_id" not in codex
-        and "subagent" not in codex
-    ):
-        return thread_id
-    return None
+    def _end(self, agent: _Agent) -> None:
+        agent.open = False
+        transcript()._event(SpanEndEvent(id=agent.span_id))

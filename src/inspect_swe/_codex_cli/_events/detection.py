@@ -22,15 +22,16 @@ SPAWN_AGENT = "spawn_agent"
 CLOSE_AGENT = "close_agent"
 WAIT_AGENT = "wait_agent"
 
-# Codex 0.153.1 `sandboxing/src/spawn.rs` wraps a completed child response in
-# an `agent_message` whose first native input_text starts with this header.
+# Codex wraps a completed child response in an `agent_message` whose first native
+# input_text starts with this header.
+# Source: codex-rs/core/src/context/inter_agent_completion_message.rs.
 FINAL_AGENT_MESSAGE_HEADER = "Message Type: FINAL_ANSWER\nTask name: "
 
 # Marker injected as a user message when Codex performs *local* compaction. Our
 # custom bridge provider always forces the local path (remote compaction is gated
 # to the real "OpenAI"/Azure providers), so this normal `/v1/responses` call is
 # the only compaction signal — and it is what Codex's own tests key on.
-# Source: codex-rs/core/templates/compact/prompt.md (injected at compact.rs:70-82).
+# Source: codex-rs/prompts/templates/compact/prompt.md (core/src/compact.rs).
 COMPACTION_MARKER = "You are performing a CONTEXT CHECKPOINT COMPACTION."
 
 
@@ -42,6 +43,8 @@ class SpawnedAgent:
     agent_type: str
     message: str
     reasoning_effort: str | None
+    task_name: str | None
+    """The v2 `task_name` argument: the last component of the sub-agent's path."""
 
 
 def find_spawned_agents(tool_calls: list[ToolCall] | None) -> list[SpawnedAgent]:
@@ -55,12 +58,16 @@ def find_spawned_agents(tool_calls: list[ToolCall] | None) -> list[SpawnedAgent]
         if not isinstance(message, str) or not message:
             continue
         reasoning = args.get("reasoning_effort")
+        task_name = args.get("task_name")
         result.append(
             SpawnedAgent(
                 call_id=tc.id,
                 agent_type=str(args.get("agent_type") or "agent"),
                 message=message,
                 reasoning_effort=str(reasoning) if reasoning else None,
+                task_name=task_name
+                if isinstance(task_name, str) and task_name
+                else None,
             )
         )
     return result
@@ -110,6 +117,16 @@ def spawn_result(message: ChatMessageTool) -> SpawnResult | None:
     return None
 
 
+def is_aborted_result(message: ChatMessageTool) -> bool:
+    """Whether Codex stopped waiting for the tool, so its output says nothing.
+
+    A `spawn_agent` call that the operator interrupts can have made its sub-agent
+    before Codex wrote this output.
+    Source: codex-rs/core/src/tools/context.rs, context_manager/normalize.rs.
+    """
+    return message.text.startswith("aborted")
+
+
 def agent_message_recipients(input_messages: list[ChatMessage]) -> set[str]:
     """V2 child routing keys carried by preserved native `agent_message` input.
 
@@ -152,6 +169,29 @@ def is_compaction_request(input_messages: list[ChatMessage]) -> bool:
         and msg.text.lstrip().startswith(COMPACTION_MARKER)
         for msg in input_messages
     )
+
+
+def thread_ids(metadata: object) -> tuple[str | None, str | None]:
+    """The Codex thread of a call and, for a sub-agent's call, its parent's thread.
+
+    The bridge copies both from Codex's request metadata to
+    `metadata["agent_bridge"]["codex"]` as `thread_id` and `parent_thread_id`.
+    The parent is the thread whose `spawn_agent` call started the sub-agent.
+    Both are `None` for a call with no thread ID.
+    """
+    if not isinstance(metadata, dict):
+        return None, None
+    agent_bridge = metadata.get("agent_bridge")
+    codex = agent_bridge.get("codex") if isinstance(agent_bridge, dict) else None
+    if not isinstance(codex, dict):
+        return None, None
+    thread_id = codex.get("thread_id")
+    if not isinstance(thread_id, str) or not thread_id:
+        return None, None
+    parent_thread_id = codex.get("parent_thread_id")
+    if not isinstance(parent_thread_id, str) or not parent_thread_id:
+        return thread_id, None
+    return thread_id, parent_thread_id
 
 
 # ---------------------------------------------------------------------------
