@@ -16,6 +16,19 @@ identity from prompt text or timing.
 The same transcript drain observes native `compact_boundary` events, so an
 interactive `/compact` is recorded even though the shell's unattended
 stream-json stdout channel does not include child-session records.
+
+A fork of a subagent copies its source's records into its own sidecar under
+the fork's agent ID, most with their UUID kept, so one response is claimed by
+two agents. Each subagent's `agent-*.meta.json` says whether it is a fork, the
+agent it was forked from, the tool-use that launched it and whether it has
+finished. The drain reads those files before any transcript: a response that a
+fork and its source both claim is the source's; an agent is bound to its span
+the moment the span opens; and a subagent's span ends only once Claude Code
+says it finished and no subagent it launched is still open.
+
+A completed call that no session file names (a subagent's own compaction
+summary is one) takes its agent from the request headers the bridge recorded,
+once a full drain has shown that no file claims it.
 """
 
 import functools
@@ -37,6 +50,7 @@ from inspect_ai.model._model_output import StopReason
 from inspect_ai.util import SandboxEnvironment
 from inspect_ai.util._span import current_span_id
 
+from ..._util.inspect_compat import BRIDGE_REQUEST_HEADERS
 from ..._util.jsonl import jsonl_records
 from .toolview import tool_view
 
@@ -49,6 +63,17 @@ _CONVERSATION_EVENT_TYPES = frozenset({"user", "assistant", "system"})
 
 # Opens a subagent sidecar, ahead of the replayed turn that spawned it.
 _FORK_CONTEXT_REF = "fork-context-ref"
+
+# Fields that stream-json stdout spells differently from the session file.
+_STDOUT_FIELD_NAMES = {
+    "agent_id": "agentId",
+    "compact_metadata": "compactMetadata",
+}
+
+# Bridge request headers Claude Code sends with each model call. The agent
+# header is absent on the main conversation's calls.
+_AGENT_HEADER = "x-claude-code-agent-id"
+_SESSION_HEADER = "x-claude-code-session-id"
 
 T = TypeVar("T")
 
@@ -108,6 +133,78 @@ class _OpenAgent:
     complete: bool = False
 
 
+@dataclass(frozen=True)
+class _AgentMetadata:
+    """What `agent-<id>.meta.json` says about a subagent; a field of another type is absent."""
+
+    is_fork: bool
+    parent_agent_id: str | None
+    tool_use_id: str | None
+    finished: bool
+
+
+def _as_session_record(line: dict[str, Any]) -> dict[str, Any]:
+    """A stream-json stdout line under the field names of the session file.
+
+    Claude Code writes one record to both under one UUID, and only the first
+    copy read is consumed. So the stdout copy has to say what the file's copy
+    says: which agent made it, and how large the history was before a
+    compaction.
+
+    `tool_use_result`, the file's `toolUseResult`, is left alone on purpose. A
+    background launch prints it at once with the agent's ID, and binding the
+    agent then would let its span end while it still works. The agent's
+    metadata file gives the same tie, together with whether it finished.
+    """
+    record = dict(line)
+    for stdout_name, name in _STDOUT_FIELD_NAMES.items():
+        if stdout_name in record:
+            record.setdefault(name, record[stdout_name])
+    compact_metadata = record.get("compactMetadata")
+    if isinstance(compact_metadata, dict) and "pre_tokens" in compact_metadata:
+        record["compactMetadata"] = {
+            "preTokens": compact_metadata["pre_tokens"],
+            **compact_metadata,
+        }
+    return record
+
+
+def _agent_id_in_path(path: str) -> str:
+    """Agent ID of `.../subagents/agent-<id>.jsonl` or `agent-<id>.meta.json`."""
+    name = path.rsplit("/", 1)[-1]
+    return name.removeprefix("agent-").split(".", 1)[0]
+
+
+def _parse_agent_metadata(path: str, text: str) -> _AgentMetadata:
+    # Claude Code replaces the file in one step, so a partial read is not a
+    # write in flight: it is corruption, and it names the file.
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as ex:
+        raise RuntimeError(f"Malformed Claude agent metadata in {path}.") from ex
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"Unexpected non-object Claude agent metadata in {path}.")
+    parent_agent_id = raw.get("parentAgentId")
+    tool_use_id = raw.get("toolUseId")
+    return _AgentMetadata(
+        is_fork=raw.get("isFork") is True,
+        parent_agent_id=parent_agent_id
+        if isinstance(parent_agent_id, str) and parent_agent_id
+        else None,
+        tool_use_id=tool_use_id
+        if isinstance(tool_use_id, str) and tool_use_id
+        else None,
+        finished=raw.get("finished") is True,
+    )
+
+
+def _response_id(event: ModelEvent) -> str | None:
+    """The reply's message ID; a completed call with no choices has none."""
+    if event.output is None or not event.output.choices:
+        return None
+    return event.output.message.id
+
+
 class LiveConsumer(ModelEventSink):
     """Sink for bridge model events and one owned Claude JSONL session.
 
@@ -131,8 +228,8 @@ class LiveConsumer(ModelEventSink):
         self._response_agents: dict[str, str | None] = {}
 
         # Stream-json child assistant message ID → originating Task/Agent
-        # tool-use ID. Unlike `agentId`, `parent_tool_use_id` is emitted by
-        # Claude's stdout before the authoritative sidecar reaches the drain.
+        # tool-use ID. `parent_tool_use_id` is on stdout alone, which arrives
+        # before the authoritative sidecar reaches the drain.
         self._response_tools: dict[str, str] = {}
 
         # Child assistant response IDs discovered in native sidecars must each
@@ -173,6 +270,11 @@ class LiveConsumer(ModelEventSink):
         # Native event UUIDs prevent a score/submit refresh from re-emitting
         # already-consumed JSONL records.
         self._seen_native_events: set[str] = set()
+
+        # Native agent ID → its `agent-<id>.meta.json`, read again at each drain.
+        # It names a fork's source, which decides between two claims on one
+        # response, and the launch that an agent's span belongs to.
+        self._agent_metadata: dict[str, _AgentMetadata] = {}
 
         # The wrapper configures these before the native drain may run. The
         # session id is known only on the unattended path, which pins its own
@@ -231,19 +333,25 @@ class LiveConsumer(ModelEventSink):
             raise RuntimeError("Claude native session has not been configured.")
 
         # Root transcripts are `<project>/<session>.jsonl`; sub-agent sidecars are
-        # `<project>/<session>/subagents/agent-*.jsonl`. With a pinned id both
-        # patterns name that session; without one they match every session.
+        # `<project>/<session>/subagents/agent-*.jsonl`, each beside its
+        # `agent-*.meta.json`. With a pinned id the patterns name that session;
+        # without one they match every session.
         session = self._session_id if self._session_id is not None else "*"
         session_file = shlex.quote(f"{session}.jsonl")
         subagent_file = shlex.quote(f"*/{session}/subagents/agent-*.jsonl")
-        await self._drain_session_files(command, session_file, subagent_file)
+        metadata_file = shlex.quote(f"*/{session}/subagents/agent-*.meta.json")
+        await self._drain_session_files(
+            command, session_file, subagent_file, metadata_file
+        )
 
         self._resolve_fork_context_holds()
         self._native_transcript_drained = True
-        self._flush_pending_events()
+        # Only now is "no file names this call" known, so only this flush may
+        # fall back to the request headers.
+        self._flush_pending_events(headers=True)
 
     async def _drain_session_files(
-        self, command: str, session_file: str, subagent_file: str
+        self, command: str, session_file: str, subagent_file: str, metadata_file: str
     ) -> None:
         """Enumerate and consume the session files, each step under its own bound."""
         assert self._sandbox is not None  # refresh checked
@@ -283,6 +391,17 @@ class LiveConsumer(ModelEventSink):
         async def read_text(path: str) -> str:
             return await sandbox.read_file(path)
 
+        async def read_sized(path: str, size: int) -> str:
+            deadline = (
+                NATIVE_DRAIN_STEP_TIMEOUT_SECONDS
+                + size / NATIVE_DRAIN_FLOOR_BYTES_PER_SECOND
+            )
+            return await step(
+                f"reading {path} ({size} bytes)",
+                functools.partial(read_text, path),
+                deadline,
+            )
+
         result = await step(
             "enumerating session files",
             lambda: sandbox.exec(
@@ -291,7 +410,8 @@ class LiveConsumer(ModelEventSink):
                     "-c",
                     'if [ -d "$HOME/.claude/projects" ]; then '
                     f'find "$HOME/.claude/projects" -type f \\( -name {session_file} '
-                    f"-o -path {subagent_file} \\) -printf '%s\\t%p\\n'; fi",
+                    f"-o -path {subagent_file} -o -path {metadata_file} \\) "
+                    "-printf '%s\\t%p\\n'; fi",
                 ],
                 user=self._user,
             ),
@@ -304,28 +424,39 @@ class LiveConsumer(ModelEventSink):
 
         self._draining_native_session = True
         try:
-            sized: list[tuple[str, int]] = []
+            transcripts: list[tuple[str, int]] = []
+            metadata_files: list[tuple[str, int]] = []
             for line in result.stdout.splitlines():
                 size_text, sep, path = line.partition("\t")
                 if not sep or not size_text.isdigit():
                     raise RuntimeError(
                         f"Claude session enumeration returned an unreadable line: {line!r}"
                     )
-                sized.append((path, int(size_text)))
-            # Claude mirrors child records in the root session without their
-            # agent ID. Consume the authoritative sidecar first so its UUID
-            # claims the child response before the mirror is deduplicated.
-            sized.sort(key=lambda entry: "/subagents/agent-" not in entry[0])
-            for path, size in sized:
-                deadline = (
-                    NATIVE_DRAIN_STEP_TIMEOUT_SECONDS
-                    + size / NATIVE_DRAIN_FLOOR_BYTES_PER_SECOND
+                files = metadata_files if path.endswith(".meta.json") else transcripts
+                files.append((path, int(size_text)))
+
+            # The metadata decides, record by record, whether a second claim on
+            # a response is a fork's copy or a conflict, so all of it is read
+            # before any transcript. It replaces what earlier drains knew only
+            # once every file was read: a drain that fails midway must not
+            # leave a running agent without its metadata, or the next bridge
+            # callback would end that agent's span under the old rule.
+            agent_metadata: dict[str, _AgentMetadata] = {}
+            for path, size in metadata_files:
+                agent_metadata[_agent_id_in_path(path)] = _parse_agent_metadata(
+                    path, await read_sized(path, size)
                 )
-                content = await step(
-                    f"reading {path} ({size} bytes)",
-                    functools.partial(read_text, path),
-                    deadline,
-                )
+            self._agent_metadata.update(agent_metadata)
+            self._bind_launched_agents()
+
+            # A fork copies its source's records, so the source is read before
+            # the fork: each claim then finds its owner already known, and a
+            # copy with a new UUID is seen as inherited rather than moved. Claude
+            # mirrors child records in the root session without their agent ID,
+            # so the root is read last and its mirror is deduplicated.
+            transcripts.sort(key=self._transcript_order)
+            for path, size in transcripts:
+                content = await read_sized(path, size)
                 for line, terminated in jsonl_records(content):
                     try:
                         raw = json.loads(line)
@@ -395,19 +526,22 @@ class LiveConsumer(ModelEventSink):
 
     def reset(self) -> None:
         """Release unresolved events and close every remaining native span."""
-        pending = list(self._pending_events.values())
+        # Each held call is evidence and keeps the best span known for it: its
+        # own agent's when a file or header names one, else the span the bridge
+        # callback ran under. The maps stay until the loop is done because a
+        # released call can open a nested span, and that span is closed below.
+        for event_id, event in list(self._pending_events.items()):
+            if not self._place_held_call(event_id, event, headers=True):
+                event.span_id = self._pending_outer_spans.get(event_id)
+            self._complete_event(event, emitted=False)
         self._pending_events.clear()
         self._pending_outer_spans.clear()
-        for event in pending:
-            # Preserve evidence on cancellation even if the process exited
-            # before Claude persisted a joinable native response record.
-            event.span_id = None
-            self._complete_event(event, emitted=False)
 
         for tool_use_id in reversed(list(self._open_agents.keys())):
             agent = self._open_agents.pop(tool_use_id)
             transcript()._event(SpanEndEvent(id=agent.span_id))
 
+        self._agent_metadata.clear()
         self._agent_to_tool.clear()
         self._response_agents.clear()
         self._response_tools.clear()
@@ -471,11 +605,15 @@ class LiveConsumer(ModelEventSink):
     ) -> None:
         """Consume a supported native conversation event exactly once by UUID.
 
-        Claude's stream-json output can mirror sidechain records but omit the
-        native agent ID that owns them. Such a record remains unowned unless it
-        provides the exact `parent_tool_use_id` that identifies its Task/Agent
-        span; otherwise the durable sidecar is authoritative.
+        Stream-json stdout names some fields differently from the session file,
+        so its lines are read under the file's names. A stdout line can also
+        mirror a sidechain record and omit the native agent ID that owns it.
+        Such a record remains unowned unless it provides the exact
+        `parent_tool_use_id` that identifies its Task/Agent span; otherwise the
+        durable sidecar is authoritative.
         """
+        if from_stdout:
+            raw = _as_session_record(raw)
         event_type = raw.get("type")
         if event_type == _FORK_CONTEXT_REF:
             # Opens a subagent sidecar. The record that follows it replays the
@@ -500,15 +638,23 @@ class LiveConsumer(ModelEventSink):
         if not isinstance(native_id, str) or not native_id:
             raise RuntimeError("Claude session event is missing its native UUID.")
         if native_id in self._seen_native_events:
-            return
-        self._seen_native_events.add(native_id)
-
-        if event_type == "assistant":
-            self._handle_assistant(raw)
-        elif event_type == "user":
-            self._handle_user(raw)
-        elif event_type == "system":
-            self._handle_system(raw)
+            # A fork keeps the UUID of most records it copies. When the copy
+            # was read before the source's own file held the record, the
+            # source arrives second and only its ownership is settled here.
+            if event_type == "assistant":
+                self._move_copied_response(raw)
+            elif event_type == "system":
+                self._move_copied_compaction(raw)
+            else:
+                return
+        else:
+            self._seen_native_events.add(native_id)
+            if event_type == "assistant":
+                self._handle_assistant(raw)
+            elif event_type == "user":
+                self._handle_user(raw)
+            elif event_type == "system":
+                self._handle_system(raw)
 
         self._flush_pending_events()
 
@@ -546,6 +692,11 @@ class LiveConsumer(ModelEventSink):
                         metadata={"description": description} if description else None,
                     )
                 )
+                # The span exists only from here, so this is the first moment
+                # the metadata's agent for this launch can be bound to it.
+                launched_agent_id = self._agent_launched_by(tc.id)
+                if launched_agent_id is not None:
+                    self._bind_agent(tc.id, launched_agent_id)
 
         if emitted:
             self._emitted_events.discard(id(event))
@@ -553,42 +704,71 @@ class LiveConsumer(ModelEventSink):
         else:
             transcript()._event(event)
 
-    def _flush_pending_events(self) -> None:
-        """Publish buffered calls whose native response IDs now identify a span."""
+    def _flush_pending_events(self, *, headers: bool = False) -> None:
+        """Publish buffered calls that a native file, or with ``headers`` a header, places."""
         for event_id, event in list(self._pending_events.items()):
-            response_id = event.output.message.id if event.output else None
-            if response_id is None or response_id not in self._response_agents:
+            # An in-flight call stays held: this path publishes it as final,
+            # and its `on_complete` would publish it a second time.
+            placed = self._place_held_call(
+                event_id, event, headers=headers and not event.pending
+            )
+            if not placed:
                 continue
-
-            tool_use_id = self._response_tools.get(response_id)
-            if tool_use_id is not None:
-                agent = self._open_agents.get(tool_use_id)
-                if agent is None:
-                    continue
-                event.span_id = agent.span_id
-                self._delivered_native_responses.add(response_id)
-            else:
-                agent_id = self._response_agents[response_id]
-                if agent_id is None:
-                    event.span_id = self._pending_outer_spans.get(event_id)
-                else:
-                    tool_use_id = self._agent_to_tool.get(agent_id)
-                    agent = (
-                        self._open_agents.get(tool_use_id)
-                        if tool_use_id is not None
-                        else None
-                    )
-                    if agent is None:
-                        continue
-                    event.span_id = agent.span_id
-                    self._delivered_native_responses.add(response_id)
-
             self._pending_outer_spans.pop(event_id, None)
             self._pending_events.pop(event_id)
             self._complete_event(event, emitted=False)
 
         self._flush_pending_compactions()
         self._close_completed_agents()
+
+    def _place_held_call(
+        self, event_id: int, event: ModelEvent, *, headers: bool
+    ) -> bool:
+        """Set a held call's span to its maker's; False leaves it held.
+
+        A file that names the reply decides. With ``headers``, a reply that no
+        file names takes the agent from the bridge's request headers, where
+        the main conversation's calls carry no agent header.
+        """
+        response_id = _response_id(event)
+        if response_id is not None and response_id in self._response_agents:
+            tool_use_id = self._response_tools.get(response_id)
+            if tool_use_id is not None:
+                agent = self._open_agents.get(tool_use_id)
+                if agent is None:
+                    return False
+                event.span_id = agent.span_id
+                self._delivered_native_responses.add(response_id)
+                return True
+            agent_id = self._response_agents[response_id]
+        elif headers:
+            request_headers = (
+                event.metadata.get(BRIDGE_REQUEST_HEADERS) if event.metadata else None
+            )
+            if not isinstance(request_headers, dict):
+                return False
+            agent_header = request_headers.get(_AGENT_HEADER)
+            if isinstance(agent_header, str) and agent_header:
+                agent_id = agent_header
+            elif _SESSION_HEADER in request_headers:
+                agent_id = None
+            else:
+                return False
+        else:
+            return False
+
+        if agent_id is None:
+            event.span_id = self._pending_outer_spans.get(event_id)
+            return True
+        tool_use_id = self._agent_to_tool.get(agent_id)
+        agent = self._open_agents.get(tool_use_id) if tool_use_id is not None else None
+        if agent is None:
+            return False
+        event.span_id = agent.span_id
+        if response_id is not None:
+            # A file that names the reply later must not hold the span open.
+            self._delivered_native_responses.add(response_id)
+        return True
 
     def _bind_agent(self, tool_use_id: str, agent_id: str) -> None:
         """Bind a native agent ID to the exact Task/Agent tool-use that created it."""
@@ -600,6 +780,68 @@ class LiveConsumer(ModelEventSink):
             raise RuntimeError("Claude native agent ID bound to multiple Task calls.")
         agent.agent_id = agent_id
         self._agent_to_tool[agent_id] = tool_use_id
+
+    def _bind_launched_agents(self) -> None:
+        """Bind each agent whose metadata names an open span's launch."""
+        for agent_id, metadata in self._agent_metadata.items():
+            if metadata.tool_use_id is not None:
+                self._bind_agent(metadata.tool_use_id, agent_id)
+
+    def _agent_launched_by(self, tool_use_id: str) -> str | None:
+        for agent_id, metadata in self._agent_metadata.items():
+            if metadata.tool_use_id == tool_use_id:
+                return agent_id
+        return None
+
+    def _sources(self, agent_id: str) -> list[str]:
+        """The agents whose records a fork inherited: its source, and that one's while it is a fork too."""
+        sources: list[str] = []
+        visited = {agent_id}
+        metadata = self._agent_metadata.get(agent_id)
+        while (
+            metadata is not None
+            and metadata.is_fork
+            and metadata.parent_agent_id is not None
+            and metadata.parent_agent_id not in visited
+        ):
+            agent_id = metadata.parent_agent_id
+            sources.append(agent_id)
+            visited.add(agent_id)
+            metadata = self._agent_metadata.get(agent_id)
+        return sources
+
+    def _transcript_order(self, entry: tuple[str, int]) -> tuple[bool, int]:
+        path = entry[0]
+        if "/subagents/agent-" not in path:
+            return (True, 0)
+        return (False, len(self._sources(_agent_id_in_path(path))))
+
+    def _move_copied_response(self, raw: dict[str, Any]) -> None:
+        """A source's own record of a reply its fork claimed first: the source made it."""
+        message = raw.get("message")
+        response_id = message.get("id") if isinstance(message, dict) else None
+        claimant = raw.get("agentId")
+        if not isinstance(response_id, str) or not isinstance(claimant, str):
+            return
+        owner = self._response_agents.get(response_id)
+        if owner is None or owner == claimant or claimant not in self._sources(owner):
+            return
+        self._native_agent_responses[owner].discard(response_id)
+        self._response_agents[response_id] = claimant
+        self._native_agent_responses.setdefault(claimant, set()).add(response_id)
+
+    def _move_copied_compaction(self, raw: dict[str, Any]) -> None:
+        """The same for a compaction mark still waiting under the fork's agent ID."""
+        claimant = raw.get("agentId")
+        if not isinstance(claimant, str):
+            return
+        for index, pending in enumerate(self._pending_compactions):
+            if pending.get("uuid") != raw.get("uuid"):
+                continue
+            owner = pending.get("agentId")
+            if isinstance(owner, str) and claimant in self._sources(owner):
+                self._pending_compactions[index] = raw
+            return
 
     def _close_bridge_agents(self, input_messages: list[ChatMessage]) -> None:
         """Mark native agents complete when their bridge tool result returns."""
@@ -615,7 +857,7 @@ class LiveConsumer(ModelEventSink):
         self._close_completed_agents()
 
     def _close_completed_agents(self) -> None:
-        """End completed children only after their native provenance is drained."""
+        """End finished children only after their native provenance is drained."""
         if (
             self._draining_native_session
             or not self._native_transcript_drained
@@ -623,15 +865,43 @@ class LiveConsumer(ModelEventSink):
             or self._pending_compactions
         ):
             return
-        for tool_use_id, agent in list(self._open_agents.items()):
-            if not agent.complete or agent.agent_id is None:
-                continue
-            expected_responses = self._native_agent_responses.get(agent.agent_id, set())
-            if not expected_responses.issubset(self._delivered_native_responses):
-                continue
-            self._open_agents.pop(tool_use_id)
-            self._agent_to_tool.pop(agent.agent_id, None)
-            transcript()._event(SpanEndEvent(id=agent.span_id))
+        # Siblings end in opening order. A parent whose subagent is still open
+        # is passed over and ends on a later pass, once that subagent has.
+        ended = True
+        while ended:
+            ended = False
+            for tool_use_id, agent in list(self._open_agents.items()):
+                agent_id = agent.agent_id
+                if agent_id is None or not self._agent_ended(agent_id, agent.complete):
+                    continue
+                self._open_agents.pop(tool_use_id)
+                self._agent_to_tool.pop(agent_id, None)
+                transcript()._event(SpanEndEvent(id=agent.span_id))
+                ended = True
+
+    def _agent_ended(self, agent_id: str, complete: bool) -> bool:
+        """Each reply a file gave the agent is stored, and Claude Code says it is done.
+
+        ``complete`` is whether a result of its launch was seen while its span
+        was open. It decides only for an agent with no metadata.
+        """
+        expected_responses = self._native_agent_responses.get(agent_id, set())
+        if not expected_responses.issubset(self._delivered_native_responses):
+            return False
+        metadata = self._agent_metadata.get(agent_id)
+        if metadata is None:
+            return complete
+        # `complete` misleads both ways. A fork's first request already carries
+        # the result of the tool-use that launched it. And a launch that was
+        # held while another agent was open can have its result read before its
+        # span opens, which leaves no mark. A subagent waits for each subagent it launched, so a
+        # late call of a child never lands after its parent's span end.
+        return metadata.finished and not any(
+            other.agent_id is not None
+            and (other_metadata := self._agent_metadata.get(other.agent_id)) is not None
+            and other_metadata.parent_agent_id == agent_id
+            for other in self._open_agents.values()
+        )
 
     # ------------------------------------------------------------------
     # JSONL event handlers
@@ -670,16 +940,14 @@ class LiveConsumer(ModelEventSink):
         ):
             raise RuntimeError("Claude native assistant parent tool ID is invalid.")
 
-        if (
-            response_id in self._response_agents
-            and self._response_agents[response_id] != response_agent_id
-        ):
-            # A sidechain record claiming a response the root already holds is
-            # either of two things, and only one of them is a conflict.
+        owner = self._response_agents.get(response_id, _UNSET)
+        if owner is not _UNSET and owner != response_agent_id:
+            # A second claim on a response is one of three things, and only
+            # one of them is a conflict.
             if (
                 raw.get("isSidechain") is True
                 and response_agent_id is not None
-                and self._response_agents[response_id] is None
+                and owner is None
             ):
                 if response_id not in self._response_tools:
                     # A subagent sidecar opens by replaying the turn that
@@ -693,6 +961,17 @@ class LiveConsumer(ModelEventSink):
                 # Otherwise the response is already tied to a Task span by a
                 # stdout mirror that could not name its agent, and the durable
                 # sidecar is authoritative for the owner: adopt it.
+            elif isinstance(owner, str) and response_agent_id is not None:
+                # A fork of a subagent copies its source's records under its
+                # own agent ID. The source made the response, whichever file
+                # was read first.
+                if owner in self._sources(response_agent_id):
+                    return
+                if response_agent_id not in self._sources(owner):
+                    raise RuntimeError(
+                        "Claude native response ID changed agent ownership."
+                    )
+                self._native_agent_responses[owner].discard(response_id)
             else:
                 raise RuntimeError("Claude native response ID changed agent ownership.")
         if (
