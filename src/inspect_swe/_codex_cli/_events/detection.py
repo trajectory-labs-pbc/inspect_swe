@@ -42,6 +42,8 @@ class SpawnedAgent:
     agent_type: str
     message: str
     reasoning_effort: str | None
+    task_name: str | None
+    """The v2 `task_name` argument: the last component of the sub-agent's path."""
 
 
 def find_spawned_agents(tool_calls: list[ToolCall] | None) -> list[SpawnedAgent]:
@@ -55,12 +57,16 @@ def find_spawned_agents(tool_calls: list[ToolCall] | None) -> list[SpawnedAgent]
         if not isinstance(message, str) or not message:
             continue
         reasoning = args.get("reasoning_effort")
+        task_name = args.get("task_name")
         result.append(
             SpawnedAgent(
                 call_id=tc.id,
                 agent_type=str(args.get("agent_type") or "agent"),
                 message=message,
                 reasoning_effort=str(reasoning) if reasoning else None,
+                task_name=task_name
+                if isinstance(task_name, str) and task_name
+                else None,
             )
         )
     return result
@@ -152,6 +158,29 @@ def is_compaction_request(input_messages: list[ChatMessage]) -> bool:
         and msg.text.lstrip().startswith(COMPACTION_MARKER)
         for msg in input_messages
     )
+
+
+def thread_ids(metadata: object) -> tuple[str | None, str | None]:
+    """The Codex thread of a call and, for a sub-agent's call, its parent's thread.
+
+    The bridge copies both from Codex's request metadata to
+    `metadata["agent_bridge"]["codex"]` as `thread_id` and `parent_thread_id`.
+    The parent is the thread whose `spawn_agent` call started the sub-agent.
+    Both are `None` for a call with no thread ID.
+    """
+    if not isinstance(metadata, dict):
+        return None, None
+    agent_bridge = metadata.get("agent_bridge")
+    codex = agent_bridge.get("codex") if isinstance(agent_bridge, dict) else None
+    if not isinstance(codex, dict):
+        return None, None
+    thread_id = codex.get("thread_id")
+    if not isinstance(thread_id, str) or not thread_id:
+        return None, None
+    parent_thread_id = codex.get("parent_thread_id")
+    if not isinstance(parent_thread_id, str) or not parent_thread_id:
+        return thread_id, None
+    return thread_id, parent_thread_id
 
 
 # ---------------------------------------------------------------------------
