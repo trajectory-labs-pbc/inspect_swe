@@ -1,3 +1,4 @@
+import json
 import shlex
 import uuid
 from pathlib import Path
@@ -405,8 +406,9 @@ def claude_code(
                 cmd.append("--allowed-tools")
                 cmd.append(",".join(cmd_allowed_tools))
             if disallowed_tools is not None and len(disallowed_tools) > 0:
-                cmd.append("--disallowed-tools")
-                cmd.append(",".join(disallowed_tools))
+                cmd.extend(
+                    _disallowed_tools_args(disallowed_tools, centaur=bool(centaur))
+                )
 
             prompt, has_assistant_response = build_user_prompt(state.messages)
 
@@ -455,6 +457,7 @@ def claude_code(
                     claude_cmd=[claude_binary] + cmd,
                     agent_env=agent_env,
                     state=state,
+                    cwd=agent_cwd,
                 )
             else:
                 # execute the agent (track debug output)
@@ -747,17 +750,63 @@ def resolve_mcp_server_allowed_tools(
     return allowed_tools
 
 
+def _disallowed_tools_args(
+    disallowed_tools: Sequence[str], *, centaur: bool
+) -> list[str]:
+    """The `--disallowed-tools` arguments for the `claude` command.
+
+    `--disallowed-tools <tools...>` is variadic. In centaur mode the command
+    becomes a shell alias, and a trailing two-word `--disallowed-tools A,B`
+    takes the prompt of `claude "a prompt"` as one more tool name. The
+    `--flag=value` form binds only its own value, so the alias gets that form.
+    """
+    tools = ",".join(disallowed_tools)
+    if centaur:
+        return [f"--disallowed-tools={tools}"]
+    return ["--disallowed-tools", tools]
+
+
+def _centaur_claude_config(cwd: str) -> str:
+    """Shell text that seeds `~/.claude.json` for the centaur login shell.
+
+    The seed skips onboarding and the bypass-permissions acknowledgement, and
+    records `cwd` as a trusted project: Claude Code 2.1.332 and later show an
+    "Is this a project you trust?" dialog, whose default answer exits, for any
+    folder with no `projects[<folder>].hasTrustDialogAccepted` entry. (Claude
+    Code never records trust for the home folder, so a session that starts
+    there is asked every time whatever is seeded.)
+
+    The rc text runs on every shell start. It writes the seed only when the file
+    holds no accepted trust entry, so what Claude Code itself saved in an
+    earlier terminal, the trust entry included, is not overwritten by the next.
+    """
+    seed = json.dumps(
+        {
+            "hasCompletedOnboarding": True,
+            "bypassPermissionsModeAccepted": True,
+            "projects": {cwd: {"hasTrustDialogAccepted": True}},
+        },
+        separators=(",", ":"),
+    )
+    return (
+        """if ! grep -q '"hasTrustDialogAccepted": *true' "$HOME"/.claude.json"""
+        f""" 2>/dev/null; then printf '%s\\n' {shlex.quote(seed)}"""
+        """ > "$HOME"/.claude.json; fi"""
+    )
+
+
 async def run_claude_code_centaur(
     options: CentaurOptions,
     claude_cmd: list[str],
     agent_env: dict[str, str],
     state: AgentState,
+    cwd: str,
 ) -> None:
     instructions = "Claude Code:\n\n - You may also use Claude Code via the 'claude' command.\n - Use 'claude --resume' if you need to resume a previous claude session."
 
     # build .bashrc content
     agent_env_vars = [f'export {k}="{v}"' for k, v in agent_env.items()]
-    claude_config = """echo '{"hasCompletedOnboarding":true,"bypassPermissionsModeAccepted":true}' > "$HOME"/.claude.json"""
+    claude_config = _centaur_claude_config(cwd)
     path_config = [
         'mkdir -p "$HOME/.local/bin"',
         'export PATH="$HOME/.local/bin:$PATH"',
