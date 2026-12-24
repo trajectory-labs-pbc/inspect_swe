@@ -37,3 +37,16 @@ plain_nested_foreground has no fork. compacted_source compacts the subagent's
 history before it forks; the compaction's own call (msg_a1_9) is in no session
 file. fork_of_main opens with `fork-context-ref` and its metadata has no
 `parentAgentId`.
+
+two_forks_unattended is one subagent whose single reply launches two forks, under
+`claude -p go --output-format stream-json --verbose` with no
+CLAUDE_CODE_FORK_SUBAGENT. `stdout.jsonl` is that run's stdout: `record` is the
+line, `after` the number of model calls that had completed when it was printed.
+Only its `user` and `assistant` lines are kept.
+Its `calls.jsonl` `ids` are the tool results in each request.
+
+one_fork_unattended (one subagent, one fork) and compacted_main_unattended (the
+main conversation compacts its history, then starts a subagent with two forks) are
+the same kind of run, with the same files. The second one's stdout also keeps its
+`compact_boundary` line. It ran with CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000 and
+CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=50. Both set CLAUDE_CODE_FORK_SUBAGENT=1.

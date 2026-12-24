@@ -64,6 +64,12 @@ _CONVERSATION_EVENT_TYPES = frozenset({"user", "assistant", "system"})
 # Opens a subagent sidecar, ahead of the replayed turn that spawned it.
 _FORK_CONTEXT_REF = "fork-context-ref"
 
+# Fields that stream-json stdout spells differently from the session file.
+_STDOUT_FIELD_NAMES = {
+    "agent_id": "agentId",
+    "compact_metadata": "compactMetadata",
+}
+
 # Bridge request headers Claude Code sends with each model call. The agent
 # header is absent on the main conversation's calls.
 _AGENT_HEADER = "x-claude-code-agent-id"
@@ -137,6 +143,32 @@ class _AgentMetadata:
     finished: bool
 
 
+def _as_session_record(line: dict[str, Any]) -> dict[str, Any]:
+    """A stream-json stdout line under the field names of the session file.
+
+    Claude Code writes one record to both under one UUID, and only the first
+    copy read is consumed. So the stdout copy has to say what the file's copy
+    says: which agent made it, and how large the history was before a
+    compaction.
+
+    `tool_use_result`, the file's `toolUseResult`, is left alone on purpose. A
+    background launch prints it at once with the agent's ID, and binding the
+    agent then would let its span end while it still works. The agent's
+    metadata file gives the same tie, together with whether it finished.
+    """
+    record = dict(line)
+    for stdout_name, name in _STDOUT_FIELD_NAMES.items():
+        if stdout_name in record:
+            record.setdefault(name, record[stdout_name])
+    compact_metadata = record.get("compactMetadata")
+    if isinstance(compact_metadata, dict) and "pre_tokens" in compact_metadata:
+        record["compactMetadata"] = {
+            "preTokens": compact_metadata["pre_tokens"],
+            **compact_metadata,
+        }
+    return record
+
+
 def _agent_id_in_path(path: str) -> str:
     """Agent ID of `.../subagents/agent-<id>.jsonl` or `agent-<id>.meta.json`."""
     name = path.rsplit("/", 1)[-1]
@@ -196,8 +228,8 @@ class LiveConsumer(ModelEventSink):
         self._response_agents: dict[str, str | None] = {}
 
         # Stream-json child assistant message ID → originating Task/Agent
-        # tool-use ID. Unlike `agentId`, `parent_tool_use_id` is emitted by
-        # Claude's stdout before the authoritative sidecar reaches the drain.
+        # tool-use ID. `parent_tool_use_id` is on stdout alone, which arrives
+        # before the authoritative sidecar reaches the drain.
         self._response_tools: dict[str, str] = {}
 
         # Child assistant response IDs discovered in native sidecars must each
@@ -573,11 +605,15 @@ class LiveConsumer(ModelEventSink):
     ) -> None:
         """Consume a supported native conversation event exactly once by UUID.
 
-        Claude's stream-json output can mirror sidechain records but omit the
-        native agent ID that owns them. Such a record remains unowned unless it
-        provides the exact `parent_tool_use_id` that identifies its Task/Agent
-        span; otherwise the durable sidecar is authoritative.
+        Stream-json stdout names some fields differently from the session file,
+        so its lines are read under the file's names. A stdout line can also
+        mirror a sidechain record and omit the native agent ID that owns it.
+        Such a record remains unowned unless it provides the exact
+        `parent_tool_use_id` that identifies its Task/Agent span; otherwise the
+        durable sidecar is authoritative.
         """
+        if from_stdout:
+            raw = _as_session_record(raw)
         event_type = raw.get("type")
         if event_type == _FORK_CONTEXT_REF:
             # Opens a subagent sidecar. The record that follows it replays the

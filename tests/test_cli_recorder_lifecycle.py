@@ -1493,7 +1493,7 @@ class _Capture:
             if (
                 file.is_file()
                 and "snap" not in relative.parts
-                and file.name != "calls.jsonl"
+                and file.name not in ("calls.jsonl", "stdout.jsonl")
             ):
                 self.files[relative.as_posix()] = read(file)
         self.session = next(p for p in self.files if "/" not in p).removesuffix(
@@ -1640,16 +1640,24 @@ class _CaptureSandbox(SandboxEnvironment):
         )
         return ExecResult(success=True, returncode=0, stdout=listing, stderr="")
 
-    async def write_file(self, file: str, contents: str | bytes) -> None:
+    async def write_file(
+        self, file: str, contents: str | bytes, user: str | None = None
+    ) -> None:
         raise AssertionError(f"unexpected write to {file}")
 
     @overload
-    async def read_file(self, file: str, text: Literal[True] = True) -> str: ...
+    async def read_file(
+        self, file: str, text: Literal[True] = True, user: str | None = None
+    ) -> str: ...
 
     @overload
-    async def read_file(self, file: str, text: Literal[False]) -> bytes: ...
+    async def read_file(
+        self, file: str, text: Literal[False], user: str | None = None
+    ) -> bytes: ...
 
-    async def read_file(self, file: str, text: bool = True) -> str | bytes:
+    async def read_file(
+        self, file: str, text: bool = True, user: str | None = None
+    ) -> str | bytes:
         import anyio
 
         path = file.removeprefix(f"{_PROJECT_DIR}/")
@@ -1905,6 +1913,91 @@ async def test_claude_nested_subagents_launched_while_another_is_open_end_once(
         await replay.drain(capture.files, order)
 
         _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "order", _orders(_THREE_SUBAGENTS), ids=_order_ids(_THREE_SUBAGENTS)
+)
+async def test_claude_unattended_run_with_two_forks_of_one_subagent_completes(
+    order: tuple[str, ...],
+) -> None:
+    """`claude -p` streams the source's replies on stdout before the completion drain.
+
+    Stdout names the agent as `agent_id`, not `agentId`, and holds no fork's
+    records. The source's own file repeats those records under the same UUIDs.
+    Its replies must still be its own when both forks' copies are read.
+    """
+    capture = _Capture("two_forks_unattended")
+    stdout = [
+        json.loads(line)
+        for line in (_CAPTURES / "two_forks_unattended" / "stdout.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        for count in range(len(capture.calls) + 1):
+            replay.feed(capture.calls[:count])
+            for row in stdout:
+                if row["after"] == count:
+                    replay.consumer.process_jsonl_line(row["record"], from_stdout=True)
+        replay.sandbox.files = dict(capture.files)
+        replay.sandbox.order = order
+        await replay.consumer.drain_completion()
+
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+async def _unattended_run(capture_name: str, order: Sequence[str]) -> _Replay:
+    """`claude -p` to its end: stdout lines as they were printed, then the one drain."""
+    capture = _Capture(capture_name)
+    stdout = [
+        json.loads(line)
+        for line in (_CAPTURES / capture_name / "stdout.jsonl").read_text().splitlines()
+    ]
+    replay = _Replay(capture)
+    for count in range(len(capture.calls) + 1):
+        replay.feed(capture.calls[:count])
+        for row in stdout:
+            if row["after"] == count:
+                replay.consumer.process_jsonl_line(row["record"], from_stdout=True)
+    replay.sandbox.files = dict(capture.files)
+    replay.sandbox.order = order
+    await replay.consumer.drain_completion()
+    return replay
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "order", _orders(_TWO_SUBAGENTS), ids=_order_ids(_TWO_SUBAGENTS)
+)
+async def test_claude_unattended_run_with_one_fork_leaves_the_source_its_replies(
+    order: tuple[str, ...],
+) -> None:
+    """One fork raises no conflict, so only the owner shows that a reply was taken."""
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = await _unattended_run("one_fork_unattended", order)
+
+        _assert_session_recorded(replay, replay.capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+async def test_claude_unattended_run_records_what_a_compaction_dropped() -> None:
+    """Stdout prints the main conversation's compaction first, under other field names."""
+    capture = _Capture("compacted_main_unattended")
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = await _unattended_run("compacted_main_unattended", capture.order)
+
+        [compaction] = [
+            event for event in transcript().events if isinstance(event, CompactionEvent)
+        ]
+        assert compaction.span_id == _OUTER_SPAN
+        assert compaction.tokens_before == 90035
+        _assert_session_recorded(replay, replay.capture.calls)
         _reset_and_assert_spans_balanced(replay)
 
 
