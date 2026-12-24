@@ -1,5 +1,9 @@
+import itertools
 import json
-from collections.abc import Iterator, Mapping
+import re
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, overload
 
 import pytest
@@ -27,6 +31,7 @@ from inspect_swe._claude_code._events import live_consumer
 from inspect_swe._claude_code._events.live_consumer import LiveConsumer
 from inspect_swe._codex_cli._events.consumer import CodexConsumer
 from inspect_swe._codex_cli._events.detection import COMPACTION_MARKER
+from inspect_swe._util.inspect_compat import BRIDGE_REQUEST_HEADERS
 from pydantic import JsonValue
 
 
@@ -1360,6 +1365,993 @@ def test_claude_records_native_child_compaction_after_identity_binding() -> None
         "trigger": "manual",
         "content": "Conversation compacted",
     }
+
+
+# ---------------------------------------------------------------------------
+# Captured Claude Code sessions: a subagent forked from another subagent.
+#
+# The fixtures under `claude_native_captures/` are real session files, captured
+# against a scripted model. A row feeds the capture's model calls through the
+# bridge callbacks and its files through a sandbox, in the order the row
+# chooses, exactly as a `task score` would.
+# ---------------------------------------------------------------------------
+
+_CAPTURES = Path(__file__).parent / "claude_native_captures"
+_PROJECT_DIR = "/home/cc/.claude/projects/project"
+_OUTER_SPAN = "human-cli"
+_CAPTURE_MODEL = "mock/model"
+_THREE_SUBAGENTS = ("a1", "a2", "a3", "main")
+_TWO_SUBAGENTS = ("a1", "a2", "main")
+
+
+def _orders(keys: tuple[str, ...]) -> list[tuple[str, ...]]:
+    return list(itertools.permutations(keys))
+
+
+def _order_ids(keys: tuple[str, ...]) -> list[str]:
+    return ["-".join(order) for order in _orders(keys)]
+
+
+@dataclass(frozen=True)
+class _Call:
+    """One model call of a capture, from its `calls.jsonl`, in bridge order."""
+
+    reply_id: str
+    agent_id: str | None
+    agent_name: str
+    parent_id: str | None
+    tool_result_ids: tuple[str, ...]
+
+
+def _parse_call(line: str, prefix: str) -> _Call:
+    row = json.loads(line)
+    agent_id = None if row["aid"] == "root" else str(row["aid"])
+    return _Call(
+        reply_id=str(row["id"]),
+        agent_id=agent_id,
+        agent_name="main" if agent_id is None else f"{prefix}{row['k']}",
+        parent_id=row.get("parent"),
+        tool_result_ids=tuple(str(tool_id) for tool_id in row["ids"]),
+    )
+
+
+def _agent_of(path: str) -> str:
+    return Path(path).name.removeprefix("agent-").split(".")[0]
+
+
+def _before_reply(text: str, reply_id: str) -> str:
+    """The session file as it was before `reply_id` was written to it."""
+    kept: list[str] = []
+    for line in text.splitlines():
+        message = json.loads(line).get("message")
+        if isinstance(message, dict) and message.get("id") == reply_id:
+            break
+        kept.append(line)
+    return "".join(f"{line}\n" for line in kept)
+
+
+def _before_compaction(text: str) -> str:
+    kept: list[str] = []
+    for line in text.splitlines():
+        if json.loads(line).get("subtype") == "compact_boundary":
+            break
+        kept.append(line)
+    return "".join(f"{line}\n" for line in kept)
+
+
+def _unfinished(metadata: str) -> str:
+    """The metadata file as Claude Code writes it while the agent still runs."""
+    fields = json.loads(metadata)
+    del fields["finished"]
+    return json.dumps(fields, separators=(",", ":"))
+
+
+def _record_of(text: str, reply_id: str) -> str:
+    return next(
+        line
+        for line in text.splitlines()
+        if (json.loads(line).get("message") or {}).get("id") == reply_id
+    )
+
+
+def _claimed_by(record: str, agent_id: str, uuid: str) -> str:
+    """The record as another agent's file would hold it."""
+    fields = json.loads(record)
+    fields["agentId"] = agent_id
+    fields["uuid"] = uuid
+    return json.dumps(fields)
+
+
+class _Capture:
+    """One captured session: its files, its agents' metadata and its model calls.
+
+    `files` maps each file's path below the projects directory to its text.
+    `agents` maps the kit's short agent names (`a1`, `a2`, ...) to agent IDs;
+    the rows order the files by those names, with `main` for the main
+    conversation. A snapshot directory loads the same way.
+
+    The scripted model numbers its replies and tool calls from 1 in each
+    capture; `prefix` keeps the IDs and names of a second session apart.
+    """
+
+    def __init__(self, name: str, *, prefix: str = "") -> None:
+        root = _CAPTURES / name
+
+        def read(file: Path) -> str:
+            text = file.read_text()
+            for kind in ("msg_", "toolu_") if prefix else ():
+                text = text.replace(kind, f"{kind}{prefix}_")
+            return text
+
+        self.calls = [
+            _parse_call(line, prefix)
+            for line in read(root / "calls.jsonl").splitlines()
+        ]
+        self.files: dict[str, str] = {}
+        for file in sorted(root.rglob("*")):
+            relative = file.relative_to(root)
+            if (
+                file.is_file()
+                and "snap" not in relative.parts
+                and file.name != "calls.jsonl"
+            ):
+                self.files[relative.as_posix()] = read(file)
+        self.session = next(p for p in self.files if "/" not in p).removesuffix(
+            ".jsonl"
+        )
+        self.metadata: dict[str, dict[str, object]] = {
+            _agent_of(path): json.loads(text)
+            for path, text in self.files.items()
+            if path.endswith(".meta.json")
+        }
+        self.agents: dict[str, str] = {
+            call.agent_name: call.agent_id
+            for call in self.calls
+            if call.agent_id is not None
+        }
+        self.names = {agent_id: name for name, agent_id in self.agents.items()}
+        self.order = (*sorted(self.agents), "main")
+        self.tool_calls: dict[str, list[ToolCall]] = {}
+        self.named: set[str] = set()
+        seen_tool_ids: set[str] = set()
+        for path, text in self.files.items():
+            if not path.endswith(".jsonl"):
+                continue
+            for line in text.splitlines():
+                record = json.loads(line)
+                if record.get("type") != "assistant":
+                    continue
+                message = record["message"]
+                self.named.add(message["id"])
+                content = message.get("content")
+                if not isinstance(content, list):
+                    continue
+                for block in content:
+                    if block.get("type") != "tool_use" or block["id"] in seen_tool_ids:
+                        continue
+                    seen_tool_ids.add(block["id"])
+                    self.tool_calls.setdefault(message["id"], []).append(
+                        ToolCall(
+                            id=block["id"],
+                            function=block["name"],
+                            arguments=block["input"],
+                        )
+                    )
+
+    def add_session(self, other: "_Capture") -> None:
+        """A second session of the same operator, started after this one."""
+        self.calls += other.calls
+        self.files |= other.files
+        self.metadata |= other.metadata
+        self.names |= other.names
+        self.tool_calls |= other.tool_calls
+        self.named |= other.named
+        self.order = (*self.order, *(key for key in other.order if key != "main"))
+
+    def key_of(self, path: str) -> str:
+        """The short name that orders this file: an agent's name, or `main`."""
+        if Path(path).name.startswith("agent-"):
+            return self.names[_agent_of(path)]
+        return "main"
+
+    def transcript(self, agent_id: str | None) -> str:
+        if agent_id is None:
+            return f"{self.session}.jsonl"
+        return f"{self.session}/subagents/agent-{agent_id}.jsonl"
+
+    def meta(self, agent_id: str) -> str:
+        return f"{self.session}/subagents/agent-{agent_id}.meta.json"
+
+    def span_of(self, agent_id: str | None) -> str:
+        """The span that owns an agent's calls: its launching tool call's."""
+        if agent_id is None:
+            return _OUTER_SPAN
+        tool_use_id = self.metadata[agent_id]["toolUseId"]
+        assert isinstance(tool_use_id, str)
+        return f"agent-{tool_use_id}"
+
+    def call(self, reply_id: str) -> _Call:
+        return next(call for call in self.calls if call.reply_id == reply_id)
+
+    def calls_through(self, reply_id: str) -> list[_Call]:
+        return self.calls[: self.calls.index(self.call(reply_id)) + 1]
+
+    def stage(
+        self,
+        *,
+        before: Mapping[str | None, str] | None = None,
+        unfinished: Collection[str] = (),
+        absent: Collection[str] = (),
+    ) -> dict[str, str]:
+        """The files at an earlier moment of the session.
+
+        `before` cuts an agent's transcript before one of its replies,
+        `unfinished` drops `finished` from an agent's metadata, and `absent`
+        removes an agent that had not started.
+        """
+        files = dict(self.files)
+        for agent_id, reply_id in (before or {}).items():
+            path = self.transcript(agent_id)
+            files[path] = _before_reply(files[path], reply_id)
+        for agent_id in unfinished:
+            files[self.meta(agent_id)] = _unfinished(files[self.meta(agent_id)])
+        for agent_id in absent:
+            del files[self.transcript(agent_id)]
+            del files[self.meta(agent_id)]
+        return files
+
+
+class _CaptureSandbox(SandboxEnvironment):
+    """Serves a capture's files to the drain, listed in the row's order.
+
+    The listing answers the drain's own `find`: metadata files only when the
+    command asks for them, so the same sandbox serves either consumer.
+    """
+
+    def __init__(self, key_of: Callable[[str], str]) -> None:
+        self.files: dict[str, str] = {}
+        self.order: Sequence[str] = ()
+        self.key_of = key_of
+        self.reads: dict[str, int] = {}
+        self.hang_first_reads: dict[str, int] = {}
+        self.raise_on_read: dict[str, Exception] = {}
+
+    async def exec(
+        self,
+        cmd: list[str],
+        input: str | bytes | None = None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        user: str | None = None,
+        timeout: int | None = None,
+        timeout_retry: bool = True,
+        concurrency: bool = True,
+    ) -> ExecResult[str]:
+        listed = [
+            path
+            for path in self.files
+            if path.endswith(".jsonl")
+            or (path.endswith(".meta.json") and "meta.json" in cmd[-1])
+        ]
+        listed.sort(key=lambda path: self.order.index(self.key_of(path)))
+        listing = "".join(
+            f"{len(self.files[path].encode())}\t{_PROJECT_DIR}/{path}\n"
+            for path in listed
+        )
+        return ExecResult(success=True, returncode=0, stdout=listing, stderr="")
+
+    async def write_file(self, file: str, contents: str | bytes) -> None:
+        raise AssertionError(f"unexpected write to {file}")
+
+    @overload
+    async def read_file(self, file: str, text: Literal[True] = True) -> str: ...
+
+    @overload
+    async def read_file(self, file: str, text: Literal[False]) -> bytes: ...
+
+    async def read_file(self, file: str, text: bool = True) -> str | bytes:
+        import anyio
+
+        path = file.removeprefix(f"{_PROJECT_DIR}/")
+        self.reads[path] = self.reads.get(path, 0) + 1
+        if self.reads[path] <= self.hang_first_reads.get(path, 0):
+            await anyio.sleep_forever()
+        if path in self.raise_on_read:
+            raise self.raise_on_read[path]
+        return self.files[path]
+
+    @classmethod
+    async def sample_cleanup(
+        cls,
+        task_name: str,
+        config: SandboxEnvironmentConfigType | None,
+        environments: dict[str, SandboxEnvironment],
+        interrupted: bool,
+    ) -> None:
+        return None
+
+
+class _Replay:
+    """Feeds a capture's calls to one consumer the way the bridge does, then drains.
+
+    Each call arrives as the bridge's pending event, with the request headers
+    in its metadata, and completes with the captured reply ID and tool calls.
+    """
+
+    def __init__(self, capture: _Capture, *, headers: bool = True) -> None:
+        self.capture = capture
+        self.headers = headers
+        self.consumer = LiveConsumer()
+        self.sandbox = _CaptureSandbox(capture.key_of)
+        self.events: dict[str, ModelEvent] = {}
+        self.completed: set[str] = set()
+        self.consumer.configure_centaur_session(self.sandbox, "cc", None)
+
+    def start(self, call: _Call) -> ModelEvent:
+        """The bridge's `on_pending`: the call is in flight."""
+        request_headers = {"x-claude-code-session-id": self.capture.session}
+        if call.agent_id is not None:
+            request_headers["x-claude-code-agent-id"] = call.agent_id
+        if call.parent_id is not None:
+            request_headers["x-claude-code-parent-agent-id"] = call.parent_id
+        event = ModelEvent(
+            model=_CAPTURE_MODEL,
+            input=[
+                ChatMessageTool(content="done", tool_call_id=tool_id)
+                for tool_id in call.tool_result_ids
+            ],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+            output=ModelOutput.from_content(_CAPTURE_MODEL, ""),
+            pending=True,
+            metadata={BRIDGE_REQUEST_HEADERS: request_headers}
+            if self.headers
+            else None,
+        )
+        self.events[call.reply_id] = event
+        self.consumer.on_pending(event)
+        return event
+
+    def finish(self, call: _Call) -> None:
+        """The bridge's `on_complete`: the captured reply arrived."""
+        event = self.events[call.reply_id]
+        event.output = ModelOutput.from_message(
+            ChatMessageAssistant(
+                id=call.reply_id,
+                content="ok",
+                tool_calls=self.capture.tool_calls.get(call.reply_id),
+            )
+        )
+        event.pending = None
+        self.completed.add(call.reply_id)
+        self.consumer.on_complete(event)
+
+    def feed(self, calls: Sequence[_Call]) -> None:
+        """Complete every call not yet completed, in bridge order."""
+        for call in calls:
+            if call.reply_id in self.completed:
+                continue
+            if call.reply_id not in self.events:
+                self.start(call)
+            self.finish(call)
+
+    async def drain(self, files: Mapping[str, str], order: Sequence[str]) -> None:
+        """A `task score`: the drain reads `files`, listed in `order`."""
+        self.sandbox.files = dict(files)
+        self.sandbox.order = order
+        await self.consumer.refresh("score")
+
+    def recorded(self, reply_id: str) -> bool:
+        event = self.events[reply_id]
+        return any(stored is event for stored in transcript().events)
+
+
+def _assert_calls_in_their_spans(replay: _Replay, recorded: Collection[_Call]) -> None:
+    """Each call in `recorded` is in the transcript; no call sits under a wrong span."""
+    capture = replay.capture
+    for reply_id, event in replay.events.items():
+        if replay.recorded(reply_id):
+            call = capture.call(reply_id)
+            assert event.span_id == capture.span_of(call.agent_id), reply_id
+    for call in recorded:
+        assert replay.recorded(call.reply_id), f"{call.reply_id} was left out"
+
+
+def _assert_replies_owned_by_their_makers(replay: _Replay) -> None:
+    """Every reply the drain has seen is owned by the agent that made it."""
+    owners = replay.consumer._response_agents
+    for call in replay.capture.calls:
+        if call.reply_id in owners:
+            assert owners[call.reply_id] == call.agent_id, call.reply_id
+
+
+def _span_ends(span_id: str) -> list[int]:
+    return [
+        index
+        for index, event in enumerate(transcript().events)
+        if isinstance(event, SpanEndEvent) and event.id == span_id
+    ]
+
+
+def _assert_span_open(span_id: str) -> None:
+    assert span_id in _span_events(SpanBeginEvent), f"{span_id} never opened"
+    assert _span_ends(span_id) == [], f"{span_id} ended"
+
+
+def _assert_span_ended_once_after_its_calls(span_id: str) -> None:
+    ends = _span_ends(span_id)
+    assert len(ends) == 1, f"{span_id} ended {len(ends)} times"
+    last_call = max(
+        (
+            index
+            for index, event in enumerate(transcript().events)
+            if isinstance(event, ModelEvent) and event.span_id == span_id
+        ),
+        default=-1,
+    )
+    assert last_call < ends[0], f"{span_id} ended before its last call"
+
+
+def _assert_session_recorded(replay: _Replay, calls: Sequence[_Call]) -> None:
+    """After a full drain: every call recorded, every finished subagent's span ended once."""
+    _assert_calls_in_their_spans(replay, calls)
+    _assert_replies_owned_by_their_makers(replay)
+    capture = replay.capture
+    assert capture.named <= replay.consumer._response_agents.keys()
+    for agent_id, metadata in capture.metadata.items():
+        if metadata.get("finished") is True:
+            _assert_span_ended_once_after_its_calls(capture.span_of(agent_id))
+        else:
+            _assert_span_open(capture.span_of(agent_id))
+
+
+def _reset_and_assert_spans_balanced(replay: _Replay) -> None:
+    """The session ends: every span the consumer opened has ended exactly once."""
+    replay.consumer.reset()
+    begins = sorted(
+        span_id for span_id in _span_events(SpanBeginEvent) if span_id != _OUTER_SPAN
+    )
+    ends = sorted(
+        span_id for span_id in _span_events(SpanEndEvent) if span_id != _OUTER_SPAN
+    )
+    assert begins == ends
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "order", _orders(_THREE_SUBAGENTS), ids=_order_ids(_THREE_SUBAGENTS)
+)
+@pytest.mark.parametrize(
+    "capture_name",
+    ["two_forks_background", "two_forks_foreground"],
+    ids=["background", "foreground"],
+)
+async def test_claude_two_forks_of_one_subagent_keep_their_own_calls(
+    capture_name: str, order: tuple[str, ...]
+) -> None:
+    """Each fork's own calls are its own; the source's replies that it copied stay the source's.
+
+    The fork's file repeats the source's records up to the launch, some under
+    their own UUID and some under a new one, so the result must not depend on
+    which file the drain reads first. In the background the launch names the
+    fork in its tool result; in the foreground only the metadata does.
+    """
+    capture = _Capture(capture_name)
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        await replay.drain(capture.files, order)
+
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "order", _orders(_THREE_SUBAGENTS), ids=_order_ids(_THREE_SUBAGENTS)
+)
+async def test_claude_fork_of_a_nested_subagent_keeps_its_own_calls(
+    order: tuple[str, ...],
+) -> None:
+    """A fork at depth three: subagent > plain nested subagent > fork of it."""
+    capture = _Capture("fork_of_nested")
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        await replay.drain(capture.files, order)
+
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "capture_name",
+    ["fork_of_nested", "plain_nested_foreground"],
+    ids=["fork", "plain"],
+)
+async def test_claude_foreground_nested_subagent_calls_are_recorded(
+    capture_name: str,
+) -> None:
+    """A foreground launch's tool result does not name the agent; its metadata must."""
+    capture = _Capture(capture_name)
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        await replay.drain(capture.files, capture.order)
+
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reverse", [False, True], ids=["listed", "reversed"])
+async def test_claude_nested_subagents_launched_while_another_is_open_end_once(
+    reverse: bool,
+) -> None:
+    """A subagent launched while another's span is open still ends, and so do its children.
+
+    A span stays open until a score, so everything the second session launches
+    is held and its spans open only during the drain. The drain has then
+    already read the results of those launches.
+    """
+    capture = _Capture("two_forks_foreground")
+    capture.add_session(_Capture("plain_nested_foreground", prefix="b"))
+    order = capture.order[::-1] if reverse else capture.order
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        await replay.drain(capture.files, order)
+
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+async def test_claude_second_score_reads_a_fork_started_after_the_first() -> None:
+    """A fork that starts between two scores is recorded by the second."""
+    capture = _Capture("two_forks_background")
+    a1, a2, a3 = capture.agents["a1"], capture.agents["a2"], capture.agents["a3"]
+    before_second_fork = capture.stage(
+        before={a1: "msg_a1_12", a2: "msg_a2_17", None: "msg_root_22"},
+        unfinished=[a1, a2],
+        absent=[a3],
+    )
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        started = capture.calls_through("msg_a2_10")
+        replay.feed(started)
+        await replay.drain(before_second_fork, capture.order)
+
+        _assert_calls_in_their_spans(replay, started)
+        _assert_replies_owned_by_their_makers(replay)
+        _assert_span_open(capture.span_of(a1))
+        _assert_span_open(capture.span_of(a2))
+        assert capture.span_of(a3) not in _span_events(SpanBeginEvent)
+
+        replay.feed(capture.calls)
+        await replay.drain(capture.files, capture.order)
+
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "first_reply", ["msg_a1_6", "msg_a1_8"], ids=["same-uuid", "new-uuid"]
+)
+async def test_claude_reply_moves_to_the_source_when_the_fork_claimed_it_first(
+    first_reply: str,
+) -> None:
+    """A reply the fork's file names first still belongs to the source when its file names it.
+
+    The source's file is cut before `first_reply` at the first score. The
+    fork's copy of the source's first reply keeps its UUID; the copy of the
+    second reply has a UUID of its own. Both must go back to the source.
+    """
+    capture = _Capture("tool_running")
+    a1 = capture.agents["a1"]
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        await replay.drain(capture.stage(before={a1: first_reply}), capture.order)
+
+        _assert_calls_in_their_spans(replay, ())
+
+        await replay.drain(capture.files, capture.order)
+
+        owners = replay.consumer._response_agents
+        assert (owners["msg_a1_6"], owners["msg_a1_8"]) == (a1, a1)
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("state", ["just-started", "call-in-flight", "tool-running"])
+async def test_claude_score_while_a_fork_works_keeps_its_calls(state: str) -> None:
+    """A score while a fork works records what is done and ends no span; the end does the rest.
+
+    `just-started`: the fork's metadata exists, its transcript does not, and the
+    source's file lags behind its calls. `call-in-flight`: both forks wait on a
+    model reply. `tool-running`: the fork runs a tool and its source's
+    metadata already reads finished.
+    """
+    in_flight: list[_Call] = []
+    if state == "call-in-flight":
+        capture = _Capture("call_in_flight")
+        a1, a2, a3 = capture.agents["a1"], capture.agents["a2"], capture.agents["a3"]
+        done = capture.calls_through("msg_a3_15")
+        in_flight = [capture.call("msg_a2_17"), capture.call("msg_a3_18")]
+        files = capture.stage(
+            before={
+                a1: "msg_a1_19",
+                a2: "msg_a2_17",
+                a3: "msg_a3_18",
+                None: "msg_root_22",
+            },
+            unfinished=[a2, a3],
+        )
+    else:
+        capture = _Capture("tool_running")
+        snapshot = _Capture(
+            "tool_running/snap/10"
+            if state == "just-started"
+            else "tool_running/snap/14"
+        )
+        done = snapshot.calls
+        files = snapshot.files
+
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(done)
+        for call in in_flight:
+            replay.start(call)
+        await replay.drain(files, capture.order)
+
+        _assert_calls_in_their_spans(replay, done)
+        _assert_replies_owned_by_their_makers(replay)
+        for call in in_flight:
+            assert not replay.recorded(call.reply_id), f"{call.reply_id} is in flight"
+        for agent_id in capture.metadata:
+            _assert_span_open(capture.span_of(agent_id))
+
+        replay.feed(capture.calls)
+        await replay.drain(capture.files, capture.order)
+
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "order", _orders(_TWO_SUBAGENTS), ids=_order_ids(_TWO_SUBAGENTS)
+)
+async def test_claude_compaction_before_a_fork_is_recorded_once(
+    order: tuple[str, ...],
+) -> None:
+    """A compaction the fork copied from its source is one event, under the source's span.
+
+    The call that wrote the summary is in no session file; it is the source's
+    too. A second score adds nothing.
+    """
+    capture = _Capture("compacted_source")
+    a1 = capture.agents["a1"]
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        await replay.drain(capture.files, order)
+        await replay.drain(capture.files, order)
+
+        compactions = [
+            event for event in transcript().events if isinstance(event, CompactionEvent)
+        ]
+        assert [event.span_id for event in compactions] == [capture.span_of(a1)]
+        assert replay.events["msg_a1_9"].span_id == capture.span_of(a1)
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+async def test_claude_compaction_moves_to_the_source_when_the_fork_copied_it_first() -> (
+    None
+):
+    """The fork's copy of the compaction arrives first; the source's own record is read later.
+
+    The copy keeps the source's UUID, so the later record is the second sight
+    of it. One event, under the source's span.
+    """
+    capture = _Capture("compacted_source")
+    a1 = capture.agents["a1"]
+    source_before_compaction = dict(capture.files)
+    source_before_compaction[capture.transcript(a1)] = _before_compaction(
+        capture.files[capture.transcript(a1)]
+    )
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        await replay.drain(source_before_compaction, capture.order)
+        await replay.drain(capture.files, capture.order)
+
+        compactions = [
+            event for event in transcript().events if isinstance(event, CompactionEvent)
+        ]
+        assert [event.span_id for event in compactions] == [capture.span_of(a1)]
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["subagent", "main", "no-headers"])
+async def test_claude_call_no_file_names_uses_its_request_header(case: str) -> None:
+    """A completed call that no session file names goes to the agent in its request headers.
+
+    `subagent`: the call that wrote a compaction summary, under the agent
+    header. `main`: a main-conversation reply not yet written, under the
+    session header alone. `no-headers`: the call stays held, as before.
+    """
+    capture = _Capture("compacted_source")
+    a1 = capture.agents["a1"]
+    summary_call = capture.call("msg_a1_9")
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture, headers=case != "no-headers")
+        replay.feed(capture.calls)
+        if case == "main":
+            await replay.drain(
+                capture.stage(before={None: "msg_root_4"}), capture.order
+            )
+            _assert_calls_in_their_spans(replay, [capture.call("msg_root_4")])
+            assert replay.events["msg_root_4"].span_id == _OUTER_SPAN
+        await replay.drain(capture.files, capture.order)
+
+        if case == "no-headers":
+            assert not replay.recorded("msg_a1_9")
+            _assert_calls_in_their_spans(
+                replay, [call for call in capture.calls if call is not summary_call]
+            )
+            replay.consumer.reset()
+            assert replay.recorded("msg_a1_9")
+            return
+        assert replay.events["msg_a1_9"].span_id == capture.span_of(a1)
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", ["agent-known", "agent-unknown", "nested"])
+async def test_claude_stop_keeps_the_span_of_each_held_call(case: str) -> None:
+    """When the session stops, a held call keeps its agent's span, else the span it was made under.
+
+    `agent-known`: the agents were bound by an earlier score. `agent-unknown`:
+    no score ran, so every held call keeps the outer span. `nested`: the held
+    call that launched the fork opens the fork's span, and the fork's held
+    call lands in it.
+    """
+    capture = _Capture("tool_running")
+    a1, a2 = capture.agents["a1"], capture.agents["a2"]
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        if case == "agent-known":
+            snapshot = _Capture("tool_running/snap/14")
+            replay.feed(snapshot.calls)
+            await replay.drain(snapshot.files, capture.order)
+            replay.feed(capture.calls)
+            held = capture.calls[len(snapshot.calls) :]
+            expected = {call.reply_id: capture.span_of(call.agent_id) for call in held}
+        elif case == "agent-unknown":
+            replay.feed(capture.calls)
+            held = capture.calls_through("msg_root_18")[3:]
+            expected = {call.reply_id: _OUTER_SPAN for call in held}
+        else:
+            snapshot = _Capture("tool_running/snap/10")
+            replay.feed(capture.calls_through("msg_a1_6"))
+            await replay.drain(snapshot.files, capture.order)
+            replay.feed(capture.calls_through("msg_a1_11"))
+            held = capture.calls_through("msg_a1_11")[-3:]
+            expected = {
+                "msg_a1_8": capture.span_of(a1),
+                "msg_a2_10": capture.span_of(a2),
+                "msg_a1_11": capture.span_of(a1),
+            }
+        for call in held:
+            assert not replay.recorded(call.reply_id), f"{call.reply_id} is held"
+
+        replay.consumer.reset()
+
+        for reply_id, span_id in expected.items():
+            assert replay.recorded(reply_id), f"{reply_id} was dropped"
+            assert replay.events[reply_id].span_id == span_id, reply_id
+        for span_id in set(expected.values()) - {_OUTER_SPAN}:
+            _assert_span_ended_once_after_its_calls(span_id)
+        begins = sorted(s for s in _span_events(SpanBeginEvent) if s != _OUTER_SPAN)
+        ends = sorted(s for s in _span_events(SpanEndEvent) if s != _OUTER_SPAN)
+        assert begins == ends
+
+
+@pytest.mark.anyio
+async def test_claude_fork_that_never_finishes_ends_at_reset() -> None:
+    """A fork whose metadata never says finished keeps its span open; `reset()` ends it once."""
+    capture = _Capture("tool_running")
+    snapshot = _Capture("tool_running/snap/14")
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(snapshot.calls)
+        await replay.drain(snapshot.files, capture.order)
+        await replay.drain(snapshot.files, capture.order)
+
+        _assert_calls_in_their_spans(replay, snapshot.calls)
+        _assert_replies_owned_by_their_makers(replay)
+        for agent_id in capture.metadata:
+            _assert_span_open(capture.span_of(agent_id))
+
+        replay.consumer.reset()
+
+        for agent_id in capture.metadata:
+            _assert_span_ended_once_after_its_calls(capture.span_of(agent_id))
+
+
+@pytest.mark.anyio
+async def test_claude_failed_drain_keeps_a_working_forks_span_open() -> None:
+    """A drain that fails leaves the spans as the last good one left them.
+
+    The fork runs a tool, a second score dies on a metadata read, and the
+    fork's next call reaches the bridge. Neither the fork's span nor its
+    source's ends; the next good score records everything.
+    """
+    capture = _Capture("tool_running")
+    snapshot = _Capture("tool_running/snap/14")
+    a1, a2 = capture.agents["a1"], capture.agents["a2"]
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(snapshot.calls)
+        await replay.drain(snapshot.files, capture.order)
+        _assert_span_open(capture.span_of(a1))
+        _assert_span_open(capture.span_of(a2))
+
+        read_error = OSError("connection reset by peer")
+        replay.sandbox.raise_on_read = {capture.meta(a2): read_error}
+        with pytest.raises(OSError) as raised:
+            await replay.drain(snapshot.files, capture.order)
+        assert raised.value is read_error
+        replay.sandbox.raise_on_read = {}
+
+        replay.feed(capture.calls_through("msg_a2_15"))
+
+        _assert_calls_in_their_spans(replay, snapshot.calls)
+        _assert_replies_owned_by_their_makers(replay)
+        _assert_span_open(capture.span_of(a1))
+        _assert_span_open(capture.span_of(a2))
+
+        replay.feed(capture.calls)
+        await replay.drain(capture.files, capture.order)
+
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+async def test_claude_fork_of_the_main_conversation_is_unchanged() -> None:
+    """A fork of the main conversation opens with `fork-context-ref` and no `parentAgentId`."""
+    capture = _Capture("fork_of_main")
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        await replay.drain(capture.files, capture.order)
+
+        assert replay.consumer._response_agents["msg_root_5"] is None
+        _assert_session_recorded(replay, capture.calls)
+        _reset_and_assert_spans_balanced(replay)
+
+
+@pytest.mark.anyio
+async def test_claude_unrelated_agents_claiming_one_reply_raise() -> None:
+    """A plain nested subagent is no fork of its parent, so a shared reply is a conflict."""
+    capture = _Capture("fork_of_nested")
+    a1, a2 = capture.agents["a1"], capture.agents["a2"]
+    files = dict(capture.files)
+    files[capture.transcript(a2)] += (
+        _claimed_by(
+            _record_of(files[capture.transcript(a1)], "msg_a1_7"),
+            a2,
+            "00000000-0000-4000-8000-000000000001",
+        )
+        + "\n"
+    )
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        with pytest.raises(RuntimeError, match="changed agent ownership"):
+            await replay.drain(files, capture.order)
+
+
+@pytest.mark.anyio
+async def test_claude_two_forks_claiming_a_reply_their_source_lacks_raise() -> None:
+    """Two forks of one source are not each other's source: a reply both hold is a conflict."""
+    capture = _Capture("two_forks_background")
+    a2, a3 = capture.agents["a2"], capture.agents["a3"]
+    files = dict(capture.files)
+    files[capture.transcript(a3)] += (
+        _claimed_by(
+            _record_of(files[capture.transcript(a2)], "msg_a2_17"),
+            a3,
+            "00000000-0000-4000-8000-000000000002",
+        )
+        + "\n"
+    )
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        with pytest.raises(RuntimeError, match="changed agent ownership"):
+            await replay.drain(files, capture.order)
+
+
+@pytest.mark.anyio
+async def test_claude_nested_fork_with_no_metadata_file_raises() -> None:
+    """Without its metadata a fork has no source, so its copy of a source reply is a conflict."""
+    capture = _Capture("two_forks_background")
+    files = dict(capture.files)
+    del files[capture.meta(capture.agents["a2"])]
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        with pytest.raises(RuntimeError, match="changed agent ownership"):
+            await replay.drain(files, capture.order)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "content",
+    ['{"agentType":"fork","isFork":true,', '["fork"]'],
+    ids=["truncated", "not-an-object"],
+)
+async def test_claude_malformed_metadata_raises_and_names_the_file(
+    content: str,
+) -> None:
+    capture = _Capture("two_forks_background")
+    meta = capture.meta(capture.agents["a2"])
+    files = dict(capture.files)
+    files[meta] = content
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        with pytest.raises(RuntimeError, match=re.escape(f"{_PROJECT_DIR}/{meta}")):
+            await replay.drain(files, capture.order)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["recovers", "outlasts"])
+async def test_claude_drain_rides_through_a_stalled_metadata_read(
+    outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A metadata read has the same per-step bound and retry as every other read."""
+    import anyio
+
+    monkeypatch.setattr(live_consumer, "NATIVE_DRAIN_STEP_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        live_consumer,
+        "NATIVE_DRAIN_RIDE_THROUGH_SECONDS",
+        5.0 if outcome == "recovers" else 0.0,
+    )
+    monkeypatch.setattr(live_consumer, "NATIVE_DRAIN_RETRY_WAIT_SECONDS", 0.0)
+    capture = _Capture("two_forks_background")
+    meta = capture.meta(capture.agents["a2"])
+    async with span("human_cli", type="agent", id=_OUTER_SPAN):
+        replay = _Replay(capture)
+        replay.feed(capture.calls)
+        replay.sandbox.hang_first_reads = {meta: 1 if outcome == "recovers" else 10**6}
+        with anyio.fail_after(5):
+            if outcome == "recovers":
+                await replay.drain(capture.files, capture.order)
+                assert replay.sandbox.reads[meta] == 2
+                _assert_session_recorded(replay, capture.calls)
+                _reset_and_assert_spans_balanced(replay)
+            else:
+                with pytest.raises(
+                    RuntimeError,
+                    match=rf"reading {re.escape(f'{_PROJECT_DIR}/{meta}')} \(\d+ bytes\) did not answer",
+                ):
+                    await replay.drain(capture.files, capture.order)
+                assert replay.sandbox.reads[meta] == 1
 
 
 def _codex_spawn(call_id: str, message: str) -> ToolCall:
