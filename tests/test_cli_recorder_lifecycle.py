@@ -583,7 +583,7 @@ async def test_codex_buffers_child_until_late_spawn_result_and_keeps_root_contin
 
 
 @pytest.mark.anyio
-async def test_codex_rejects_multi_recipient_bootstrap_without_exact_single_span() -> (
+async def test_codex_marks_multi_recipient_bootstrap_without_exact_single_span() -> (
     None
 ):
     consumer = CodexConsumer()
@@ -647,11 +647,12 @@ async def test_codex_rejects_multi_recipient_bootstrap_without_exact_single_span
 
         assert root_continuation.span_id == "human-cli"
         assert ambiguous_child not in transcript().events
-        with pytest.raises(
-            RuntimeError,
-            match="Codex child events were not bound to an exact native spawn result",
-        ):
-            consumer.reset()
+        consumer.reset()
+        assert sum(event is ambiguous_child for event in transcript().events) == 1
+        assert ambiguous_child.span_id == "human-cli"
+        assert ambiguous_child.metadata == {
+            "codex_unmatched_sub_agent": [first_path, second_path]
+        }
         assert _span_events(SpanEndEvent) == [
             "agent-spawn-second",
             "agent-spawn-first",
