@@ -814,3 +814,27 @@ def test_sub_agent_goes_on_after_codex_is_launched_again(monkeypatch: Any) -> No
     assert codex.notes() == []
     assert again.span_id == "agent-call_a"
     assert [e.id for e in codex.transcript.span_ends()] == ["agent-call_a"]
+
+
+@pytest.mark.parametrize("closes", [1, 2])
+def test_name_given_again_by_a_held_parent(monkeypatch: Any, closes: int) -> None:
+    """A sub-agent whose own calls are held starts `b` twice; the first `b` made no call.
+
+    The second `b` must not be filed under the first one's start.
+    """
+    codex = _Codex(monkeypatch)
+    task = _task_for("/root/p")
+    history: list[ChatMessage] = [task, _started("call_1", "/root/p/b")]
+    # `main` never reads the result of this start, so every call of `p` is held.
+    codex.call("main", [GO], spawns={"call_p": "p"})
+    codex.call("p", [task], parent="main", spawns={"call_1": "b"})
+    codex.call("p", history, parent="main")
+    if closes == 2:
+        codex.consumer.reset()
+    codex.call("p", history, parent="main", spawns={"call_2": "b"})
+    b_task = _agent_message_user("/root/p", "/root/p/b")
+    b = codex.call("b-2", [b_task], parent="p")
+    codex.call("p", [*history, _started("call_2", "/root/p/b")], parent="main")
+    codex.consumer.reset()
+
+    assert b.span_id == "agent-call_2"
