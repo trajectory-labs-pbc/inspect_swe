@@ -22,15 +22,16 @@ SPAWN_AGENT = "spawn_agent"
 CLOSE_AGENT = "close_agent"
 WAIT_AGENT = "wait_agent"
 
-# Codex 0.153.1 `sandboxing/src/spawn.rs` wraps a completed child response in
-# an `agent_message` whose first native input_text starts with this header.
+# Codex wraps a completed child response in an `agent_message` whose first native
+# input_text starts with this header.
+# Source: codex-rs/core/src/context/inter_agent_completion_message.rs.
 FINAL_AGENT_MESSAGE_HEADER = "Message Type: FINAL_ANSWER\nTask name: "
 
 # Marker injected as a user message when Codex performs *local* compaction. Our
 # custom bridge provider always forces the local path (remote compaction is gated
 # to the real "OpenAI"/Azure providers), so this normal `/v1/responses` call is
 # the only compaction signal — and it is what Codex's own tests key on.
-# Source: codex-rs/core/templates/compact/prompt.md (injected at compact.rs:70-82).
+# Source: codex-rs/prompts/templates/compact/prompt.md (core/src/compact.rs).
 COMPACTION_MARKER = "You are performing a CONTEXT CHECKPOINT COMPACTION."
 
 

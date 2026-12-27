@@ -63,8 +63,8 @@ class _Agent:
     name: str | None = None
     # whether the start's thread read a result for it; a refusal is one too
     resulted: bool = False
-    # the sub-agent's thread, once one of its calls matched the start
-    bound_thread_id: str | None = None
+    # whether the sub-agent's thread is known: one of its calls matched the start
+    bound: bool = False
     open: bool = True
 
 
@@ -136,7 +136,7 @@ class CodexConsumer(ModelEventSink):
                 "Codex sub-agent calls matched no start and were written in the "
                 f"span they were made under: {', '.join(names)}"
             )
-        for agent in reversed(list(self._agents.values())):
+        for agent in reversed(self._agents.values()):
             if agent.open:
                 self._end(agent)
 
@@ -159,8 +159,9 @@ class CodexConsumer(ModelEventSink):
         self._read_spawn_results(event.input, thread_id)
         self._place_held()
         completed = completed_agent_keys(event.input)
+        session = self._session_of(thread_id)
         for name in completed:
-            self._end_agents(name, self._session_of(thread_id))
+            self._end_agents(name, session)
 
         if thread_id is not None and parent_thread_id is None:
             event.span_id = self.outer_span_id
@@ -215,18 +216,15 @@ class CodexConsumer(ModelEventSink):
             if agent is None:
                 return None
             self._threads[call.thread_id] = agent
-            agent.bound_thread_id = call.thread_id
+            agent.bound = True
         return agent.span_id
 
     def _span_by_name_alone(self, names: list[str]) -> str | None:
-        """The one open agent that every name selects, else None."""
-        found: _Agent | None = None
-        for name in names:
-            agents = [a for a in self._agents.values() if a.open and a.name == name]
-            if len(agents) != 1 or (found is not None and agents[0] is not found):
-                return None
-            found = agents[0]
-        return found.span_id if found is not None else None
+        """The one open agent that the call's single name selects, else None."""
+        if len(names) != 1:
+            return None
+        agents = [a for a in self._agents.values() if a.open and a.name == names[0]]
+        return agents[0].span_id if len(agents) == 1 else None
 
     def _start_for(
         self, parent_thread_id: str, name: str, arrived: int
@@ -243,7 +241,7 @@ class CodexConsumer(ModelEventSink):
             for agent in self._agents.values()
             if agent.thread_id == parent_thread_id and agent.started < arrived
         ]
-        matches = [a for a in starts if a.name == name and a.bound_thread_id is None]
+        matches = [a for a in starts if a.name == name and not a.bound]
         if not matches:
             return None
         match = max(matches, key=lambda agent: agent.started)
@@ -275,8 +273,8 @@ class CodexConsumer(ModelEventSink):
             self._write_held(held)
 
     def _write_held(self, held: _Held) -> None:
-        # The start of an agent this call started may itself have been held, so
-        # the results it reads were not read at arrival.
+        # The earlier call that made a start may itself have been held, so the
+        # start's result in this call was not read at arrival.
         self._read_spawn_results(held.event.input, held.thread_id)
         self._write(held.event)
         if held.completed is not None:
@@ -303,10 +301,9 @@ class CodexConsumer(ModelEventSink):
             **(event.metadata or {}),
             "codex_unmatched_sub_agent": held.names,
         }
-        # The bridge may have written the event while it was held; a second
-        # `_event` of the same uuid raises.
-        resident = transcript().history.resident_events
-        if any(resident_event.uuid == event.uuid for resident_event in resident):
+        # Only this consumer should write the event, but `_event` raises on a
+        # second write, and a close must not fail.
+        if transcript()._is_resident(event):
             transcript()._event_updated(event)
         else:
             self._write(event)

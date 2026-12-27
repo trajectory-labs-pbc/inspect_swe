@@ -3,8 +3,10 @@
 Multi-Agent V2 uses opaque `task_name` routing keys and encrypted spawn
 messages. The consumer opens a generic child span for each `spawn_agent`, then
 binds it only after the matching native spawn result returns its routing key.
-Subsequent raw Responses `agent_message` recipients select the child exactly;
-their human-readable text and model name are never identity signals.
+The raw Responses `agent_message` recipient of a child's first call selects the
+child exactly, and each later call follows the child's Codex thread ID. A call
+with no thread ID is matched by its recipient alone. Human-readable text and the
+model name are never identity signals.
 
 Completion is likewise native: a `FINAL_ANSWER` agent-message envelope reports
 the finished author's routing key. The bridge preserves these envelopes in
@@ -127,11 +129,9 @@ def _model_event(
 class _TranscriptStub:
     def __init__(self) -> None:
         self.events: list[Any] = []
-        self.history = self
 
-    @property
-    def resident_events(self) -> list[Any]:
-        return self.events
+    def _is_resident(self, event: Any) -> bool:
+        return any(written is event for written in self.events)
 
     def _event(self, event: Any) -> None:
         self.events.append(event)
@@ -591,7 +591,10 @@ def test_call_with_no_matching_start_is_written_once_and_marked(
 def test_sample_keeps_its_score_when_a_call_stays_unmatched(
     already: str, tmp_path: Path
 ) -> None:
-    """The bridge can update a call in the transcript while the consumer holds it."""
+    """`already` is what another writer did to the held call before the close.
+
+    The bridge updates a held call in the transcript. Nothing writes one today.
+    """
     held_uuids: list[str | None] = []
 
     class Consumer(CodexConsumer):
