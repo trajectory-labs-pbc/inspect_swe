@@ -838,3 +838,25 @@ def test_name_given_again_by_a_held_parent(monkeypatch: Any, closes: int) -> Non
     codex.consumer.reset()
 
     assert b.span_id == "agent-call_2"
+
+
+@pytest.mark.parametrize("output", ["aborted", "aborted by user after 0.4s"])
+def test_aborted_start_can_have_made_its_sub_agent(
+    monkeypatch: Any, output: str
+) -> None:
+    """The operator stopped the main agent while it started a second `a`."""
+    codex = _Codex(monkeypatch)
+    history: list[ChatMessage] = [GO, _started("call_1", "/root/a")]
+    codex.call("main", [GO], spawns={"call_1": "a"})
+    codex.call("main", history, spawns={"call_2": "a"})
+    aborted = _spawn_result_tool_message("call_2", output)
+    codex.call("main", [*history, aborted])
+    a = codex.call("a-2", [_task_for("/root/a")], parent="main")
+    codex.consumer.reset()
+
+    assert a.span_id == OUTER
+    (note,) = codex.notes()
+    assert note.data == {
+        "unmatched_sub_agents": ["/root/a"],
+        "model_event_uuids": [a.uuid],
+    }

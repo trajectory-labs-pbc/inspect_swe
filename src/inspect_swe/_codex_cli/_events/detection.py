@@ -117,6 +117,16 @@ def spawn_result(message: ChatMessageTool) -> SpawnResult | None:
     return None
 
 
+def is_aborted_result(message: ChatMessageTool) -> bool:
+    """Whether Codex stopped waiting for the tool, so its output says nothing.
+
+    A `spawn_agent` call that the operator interrupts can have made its sub-agent
+    before Codex wrote this output.
+    Source: codex-rs/core/src/tools/context.rs, context_manager/normalize.rs.
+    """
+    return message.text.startswith("aborted")
+
+
 def agent_message_recipients(input_messages: list[ChatMessage]) -> set[str]:
     """V2 child routing keys carried by preserved native `agent_message` input.
 

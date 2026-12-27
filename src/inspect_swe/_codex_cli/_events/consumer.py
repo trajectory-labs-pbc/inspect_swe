@@ -38,6 +38,7 @@ from .detection import (
     completed_agent_keys,
     find_close_targets,
     find_spawned_agents,
+    is_aborted_result,
     is_compaction_request,
     spawn_result,
     thread_ids,
@@ -379,6 +380,7 @@ class CodexConsumer(ModelEventSink):
     ) -> None:
         """Take each start's result that the thread of the start reads.
 
+        An aborted start has no result: its sub-agent can exist all the same.
         A sub-agent started with its parent's history carries a synthetic
         `aborted` result for its own start, so a result counts only in a call of
         the thread that made the start, or when either has no thread ID.
@@ -387,7 +389,7 @@ class CodexConsumer(ModelEventSink):
             if not isinstance(msg, ChatMessageTool) or msg.tool_call_id is None:
                 continue
             agent = self._agents.get(msg.tool_call_id)
-            if agent is None or agent.resulted:
+            if agent is None or agent.resulted or is_aborted_result(msg):
                 continue
             if (
                 agent.thread_id is not None
