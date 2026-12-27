@@ -235,7 +235,16 @@ class CodexConsumer(ModelEventSink):
         Codex gives a name again only when its earlier holder has gone, so of
         several unbound starts with the name the newest wins, and while a newer
         start with the same `task_name` has no result yet the call waits for it.
+        It waits too while a call of the parent thread that completed before is
+        held: that call can have made a start that is not known yet.
         """
+        if any(
+            held.thread_id == parent_thread_id
+            and held.completed is not None
+            and held.completed < arrived
+            for held in self._held
+        ):
+            return None
         starts = [
             agent
             for agent in self._agents.values()
