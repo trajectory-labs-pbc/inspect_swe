@@ -78,8 +78,7 @@ class _Held:
     parent_thread_id: str | None
     # the names the call carries: its recipients, else its own thread ID
     names: list[str]
-    # the consumer's clock at the call's arrival, and at its completion if any
-    arrived: int
+    # the consumer's clock at the call's completion, if it completed
     completed: int | None = None
 
 
@@ -93,10 +92,10 @@ class CodexConsumer(ModelEventSink):
         # One lookup of the parent, never a walk: the IDs come from the sandbox.
         self._sessions: dict[str, str] = {}
         self._held: list[_Held] = []
-        # Advanced by each callback. Codex learns of a start only from the
-        # finished response, so a call matches only a start whose call completed
-        # before the call arrived.
+        # Advanced by each callback, to compare a start with a thread.
         self._clock = 0
+        # thread ID → the clock at its first call
+        self._first_calls: dict[str, int] = {}
         # name → nickname (Codex's friendly per-agent name), for tool views
         self._nicknames: dict[str, str] = {}
 
@@ -149,6 +148,7 @@ class CodexConsumer(ModelEventSink):
         self._clock += 1
         thread_id, parent_thread_id = thread_ids(event.metadata)
         if thread_id is not None and thread_id not in self._sessions:
+            self._first_calls[thread_id] = self._clock
             if parent_thread_id is None:
                 self._sessions[thread_id] = thread_id
             else:
@@ -173,7 +173,7 @@ class CodexConsumer(ModelEventSink):
         names = sorted(recipients)
         if not names and thread_id is not None:
             names = [thread_id]
-        call = _Held(event, thread_id, parent_thread_id, names, arrived=self._clock)
+        call = _Held(event, thread_id, parent_thread_id, names)
         span_id = self._span_of(call)
         if span_id is not None:
             event.span_id = span_id
@@ -213,7 +213,9 @@ class CodexConsumer(ModelEventSink):
         if agent is None:
             if len(call.names) != 1 or call.parent_thread_id is None:
                 return None
-            agent = self._start_for(call.parent_thread_id, call.names[0], call.arrived)
+            agent = self._start_for(
+                call.parent_thread_id, call.names[0], self._first_calls[call.thread_id]
+            )
             if agent is None:
                 return None
             self._threads[call.thread_id] = agent
@@ -228,40 +230,49 @@ class CodexConsumer(ModelEventSink):
         return agents[0].span_id if len(agents) == 1 else None
 
     def _start_for(
-        self, parent_thread_id: str, name: str, arrived: int
+        self, parent_thread_id: str, name: str, first_call: int
     ) -> _Agent | None:
-        """The start of the parent thread that `name` matches, or None.
+        """The start by the parent thread that made the sub-agent `name`, or None.
 
-        Only a start whose call completed before the call arrived can be meant.
-        Codex gives a name again only when its earlier holder has gone, so of
-        several unbound starts with the name the newest wins, and while a newer
-        start with the same `task_name` has no result yet the call waits for it.
-        It waits too while a call of the parent thread that completed before is
-        held: that call can have made a start that is not known yet.
+        `first_call` is the clock at the sub-agent's first call. Codex makes a
+        sub-agent from the finished response of its parent, so only a start that
+        completed before then can be the one. While a call of the parent that
+        completed before then is held, a start in it is not known yet.
+
+        Of several such starts only the newest can be the one, by a rule of Codex
+        that the log does not show: a name is given again only when its earlier
+        holder can no longer work. Check it again when Codex moves. In
+        rust-v0.174.0, `reserve_agent_path` (core/src/agent/registry.rs) refuses a
+        name that an agent holds, and only `release_spawned_thread` frees it.
+
+        That start must have returned the name, and no other thread may be bound
+        to it. A refused start made no sub-agent and does not count.
         """
         if any(
             held.thread_id == parent_thread_id
             and held.completed is not None
-            and held.completed < arrived
+            and held.completed < first_call
             for held in self._held
         ):
             return None
+        task_name = name.rsplit("/", 1)[-1]
         starts = [
             agent
             for agent in self._agents.values()
-            if agent.thread_id == parent_thread_id and agent.started < arrived
+            if agent.thread_id == parent_thread_id
+            and agent.started < first_call
+            and (
+                agent.name == name
+                or (not agent.resulted and agent.task_name == task_name)
+            )
         ]
-        matches = [a for a in starts if a.name == name and not a.bound]
-        if not matches:
+        latest = max((agent.started for agent in starts), default=None)
+        # One response can hold two starts with the name, and Codex accepts one:
+        # the start that returned the name.
+        newest = [a for a in starts if a.started == latest and a.name == name]
+        if len(newest) != 1 or newest[0].bound:
             return None
-        match = max(matches, key=lambda agent: agent.started)
-        task_name = name.rsplit("/", 1)[-1]
-        if any(
-            a.task_name == task_name and not a.resulted and a.started > match.started
-            for a in starts
-        ):
-            return None
-        return match
+        return newest[0]
 
     def _place_held(self) -> None:
         """Write the oldest held call that matches, until none does.

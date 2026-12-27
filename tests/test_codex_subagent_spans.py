@@ -860,3 +860,37 @@ def test_aborted_start_can_have_made_its_sub_agent(
         "unmatched_sub_agents": ["/root/a"],
         "model_event_uuids": [a.uuid],
     }
+
+
+@pytest.mark.parametrize("relaunch", [True, False])
+def test_unanswered_sub_agent_does_not_take_a_later_start(
+    monkeypatch: Any, relaunch: bool
+) -> None:
+    codex = _Codex(monkeypatch)
+    codex.call("main", [GO], spawns={"call_1": "a"})
+    first = codex.call("a-1", [_task_for("/root/a")], parent="main")
+    if relaunch:
+        codex.consumer.reset()
+    codex.call("main", [GO], spawns={"call_2": "a"})
+    codex.call("main", [GO, _started("call_2", "/root/a")])
+    again = codex.call("a-1", [_task_for("/root/a")], parent="main")
+    second = codex.call("a-2", [_task_for("/root/a")], parent="main")
+    codex.consumer.reset()
+
+    assert [first.span_id, again.span_id] == [OUTER] * 2
+    assert second.span_id == "agent-call_2"
+
+
+def test_one_response_starts_a_name_twice_and_one_start_is_aborted(
+    monkeypatch: Any,
+) -> None:
+    """The start that returned the name holds it, so Codex refused the other."""
+    codex = _Codex(monkeypatch)
+    aborted = _spawn_result_tool_message("call_2", "aborted by user after 0.4s")
+    codex.call("main", [GO], spawns={"call_1": "a", "call_2": "a"})
+    codex.call("main", [GO, _started("call_1", "/root/a"), aborted])
+    a = codex.call("a", [_task_for("/root/a")], parent="main")
+    codex.consumer.reset()
+
+    assert codex.notes() == []
+    assert a.span_id == "agent-call_1"
